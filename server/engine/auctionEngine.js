@@ -14,6 +14,13 @@
  */
 
 export const MIN_BASE_RESERVE_LAKHS = 30;
+export const MAX_SQUAD_SIZE = 11;
+
+export function recomputeTeamCounters(team) {
+  team.overseasCount = team.squad.filter((p) => p.isOverseas).length;
+  team.wkCount = team.squad.filter((p) => p.isWicketkeeper).length;
+  team.bowlerOptionsCount = team.squad.filter((p) => p.primaryRole === 'Bowler' || p.primaryRole === 'All-Rounder').length;
+}
 
 export function getNextBidAmount(currentBid, basePrice, hasBidder) {
   if (!hasBidder) return basePrice;
@@ -85,8 +92,8 @@ export class AuctionEngine {
       timeLeftMs: 10000,
       gavelStage: 'OPEN', // OPEN | GOING_ONCE | GOING_TWICE | SOLD | UNSOLD
       lastEvent: null,
-      minSquadSize: config.minSquadSize || 11,
-      maxSquadSize: config.maxSquadSize || 25,
+      minSquadSize: MAX_SQUAD_SIZE,
+      maxSquadSize: MAX_SQUAD_SIZE,
       maxOverseas: 8
     };
 
@@ -97,8 +104,10 @@ export class AuctionEngine {
   stop() {
     if (this.timerInterval) clearInterval(this.timerInterval);
     if (this.lotTimeout) clearTimeout(this.lotTimeout);
+    if (this.aiTimeout) clearTimeout(this.aiTimeout);
     this.timerInterval = null;
     this.lotTimeout = null;
+    this.aiTimeout = null;
   }
 
   startLoop() {
@@ -139,15 +148,15 @@ export class AuctionEngine {
     if (this.state.highestBidderId === franchiseId) {
       return { ok: false, reason: 'You already hold the highest bid' };
     }
-    if (team.squad.length >= this.state.maxSquadSize) {
-      return { ok: false, reason: `Squad full (max ${this.state.maxSquadSize})` };
+    if (team.squad.length >= MAX_SQUAD_SIZE) {
+      return { ok: false, reason: 'Your squad is full (11/11). Sell a player to open a slot.' };
     }
     if (player.isOverseas && team.overseasCount >= this.state.maxOverseas) {
       return { ok: false, reason: `Overseas limit reached (max ${this.state.maxOverseas})` };
     }
 
-    // Purse reservation safeguard: keep ₹30L for each remaining slot up to minSquadSize (11)
-    const slotsStillNeededAfterThis = Math.max(0, this.state.minSquadSize - (team.squad.length + 1));
+    // Purse reservation safeguard: keep ₹30L for each remaining slot up to MAX_SQUAD_SIZE (11)
+    const slotsStillNeededAfterThis = Math.max(0, MAX_SQUAD_SIZE - (team.squad.length + 1));
     const minReserve = slotsStillNeededAfterThis * MIN_BASE_RESERVE_LAKHS;
     const maxAllowedBid = team.purseRemaining - minReserve;
 
@@ -204,7 +213,34 @@ export class AuctionEngine {
     this.state.bidHistory = this.state.bidHistory.slice(0, 12);
 
     this.onBroadcast();
+    this.scheduleAITakeoverBid();
     return { ok: true };
+  }
+
+  scheduleAITakeoverBid() {
+    if (this.aiTimeout) clearTimeout(this.aiTimeout);
+    if (!this.state || this.state.status === 'PAUSED' || this.state.status === 'COMPLETED' || !this.state.currentPlayer) return;
+    const hasAI = Object.values(this.state.teams).some((t) => t.isAI && t.squad.length < MAX_SQUAD_SIZE);
+    if (!hasAI) return;
+
+    this.aiTimeout = setTimeout(() => {
+      if (!this.state || this.state.status !== 'LIVE' || !this.state.currentPlayer) return;
+      if (this.state.gavelStage === 'SOLD' || this.state.gavelStage === 'UNSOLD') return;
+      const p = this.state.currentPlayer;
+      const req = getNextBidAmount(this.state.currentBid, p.basePrice, Boolean(this.state.highestBidderId));
+      const aiEligible = Object.values(this.state.teams).filter((t) => {
+        if (!t.isAI || t.franchiseId === this.state.highestBidderId) return false;
+        if (this.state.passedTeams.includes(t.franchiseId)) return false;
+        const chk = this.canTeamBid(t.franchiseId, req);
+        if (!chk.ok) return false;
+        const fairMax = Math.min(chk.maxAllowedBid, Math.max(p.basePrice * 2, Math.round((p.ratings?.overall || 75) * 8)));
+        return req <= fairMax;
+      });
+      if (aiEligible.length > 0) {
+        const chosen = aiEligible[Math.floor(Math.random() * aiEligible.length)];
+        this.placeBid(chosen.franchiseId, req);
+      }
+    }, 1200);
   }
 
   passPlayer(franchiseId) {
@@ -237,6 +273,9 @@ export class AuctionEngine {
 
     if (this.state.highestBidderId) {
       const winner = this.state.teams[this.state.highestBidderId];
+      if (!winner || winner.squad.length >= MAX_SQUAD_SIZE) {
+        this.state.highestBidderId = null;
+      } else {
       const finalPrice = this.state.currentBid;
       const boughtPlayer = {
         ...player,
@@ -249,11 +288,7 @@ export class AuctionEngine {
 
       winner.purseRemaining -= finalPrice;
       winner.squad.push(boughtPlayer);
-      if (boughtPlayer.isOverseas) winner.overseasCount += 1;
-      if (boughtPlayer.isWicketkeeper) winner.wkCount += 1;
-      if (boughtPlayer.primaryRole === 'Bowler' || boughtPlayer.primaryRole === 'All-Rounder') {
-        winner.bowlerOptionsCount += 1;
-      }
+      recomputeTeamCounters(winner);
 
       this.state.gavelStage = 'SOLD';
       this.state.soldLog.unshift({
@@ -274,7 +309,9 @@ export class AuctionEngine {
         primaryColor: winner.primaryColor,
         price: finalPrice
       };
-    } else {
+      }
+    }
+    if (!this.state.highestBidderId) {
       this.state.gavelStage = 'UNSOLD';
       if (this.state.round === 'MAIN') {
         this.state.unsoldPool.push({ ...player, auctionStatus: 'unsold' });
@@ -327,6 +364,7 @@ export class AuctionEngine {
     this.state.gavelStage = 'OPEN';
 
     this.onBroadcast();
+    this.scheduleAITakeoverBid();
   }
 
   startAcceleratedRound() {
@@ -418,14 +456,46 @@ export class AuctionEngine {
       };
       team.purseRemaining = Math.max(0, team.purseRemaining - actualPrice);
       team.squad.push(bought);
-      if (bought.isOverseas) team.overseasCount += 1;
-      if (bought.isWicketkeeper) team.wkCount += 1;
-      if (bought.primaryRole === 'Bowler' || bought.primaryRole === 'All-Rounder') {
-        team.bowlerOptionsCount += 1;
-      }
+      recomputeTeamCounters(team);
     }
 
     this.finishAuction();
+  }
+
+  quickFillTeam(franchiseId) {
+    if (!this.state) return { ok: false, reason: 'Auction not initialized' };
+    const team = this.state.teams[franchiseId];
+    if (!team) return { ok: false, reason: 'Team not found' };
+    if (team.squad.length >= MAX_SQUAD_SIZE) {
+      return { ok: false, reason: 'Squad already has 11 players' };
+    }
+    const alreadyBoughtIds = new Set();
+    for (const t of Object.values(this.state.teams)) {
+      for (const p of t.squad) alreadyBoughtIds.add(p.id);
+    }
+    const pool = [...this.state.unsoldPool, ...this.state.queue].filter((p) => !alreadyBoughtIds.has(p.id));
+    while (team.squad.length < MAX_SQUAD_SIZE && pool.length > 0) {
+      const slotsAfter = Math.max(0, MAX_SQUAD_SIZE - (team.squad.length + 1));
+      const maxBudget = Math.max(0, team.purseRemaining - slotsAfter * MIN_BASE_RESERVE_LAKHS);
+      const indianCount = team.squad.length - team.overseasCount;
+      const needIndian = 7 - indianCount >= MAX_SQUAD_SIZE - team.squad.length;
+      const idx = pool.findIndex((p) => !(p.isOverseas && (team.overseasCount >= this.state.maxOverseas || needIndian)));
+      const pickIdx = idx !== -1 ? idx : 0;
+      const picked = pool.splice(pickIdx, 1)[0];
+      const price = Math.min(team.purseRemaining, Math.min(picked.basePrice, Math.max(MIN_BASE_RESERVE_LAKHS, maxBudget)));
+      team.purseRemaining = Math.max(0, team.purseRemaining - price);
+      team.squad.push({
+        ...picked,
+        franchiseId: team.franchiseId,
+        currentOwner: team.shortName,
+        squadMembership: team.name,
+        soldPrice: price,
+        auctionStatus: 'autofill'
+      });
+      recomputeTeamCounters(team);
+    }
+    this.onBroadcast();
+    return { ok: true };
   }
 
   finishAuction() {

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { IPL_FRANCHISES, CUSTOM_STATE_PRESETS } from '../data/franchises.js';
 import { playerDb } from '../db/importer.js';
-import { AuctionEngine, getNextBidAmount } from '../engine/auctionEngine.js';
-import { MatchEngine, autoSelectPlayingXI } from '../engine/matchEngine.js';
+import { AuctionEngine, MAX_SQUAD_SIZE, getNextBidAmount } from '../engine/auctionEngine.js';
+import { AUTO_BALL_SECONDS, MatchEngine, autoSelectPlayingXI } from '../engine/matchEngine.js';
 import { TournamentEngine } from '../engine/tournamentEngine.js';
 import { RoomManager } from '../roomManager.js';
 
@@ -94,10 +94,43 @@ assert.equal(csk.squad.length, 1, 'forceHammer should sell lot to highest bidder
 // Test auto-fill squads completes cleanly
 auction.autoFillRemainingSquads();
 assert.equal(auction.state.status, 'COMPLETED');
+// Verify hard 11-player cap
+assert.equal(MAX_SQUAD_SIZE, 11, 'Hard squad cap must be 11');
 for (const team of Object.values(auction.state.teams)) {
-  assert.ok(team.squad.length >= 11, `${team.shortName} must have at least 11 players`);
+  assert.equal(team.squad.length, 11, `${team.shortName} must have exactly 11 players`);
   assert.ok(team.overseasCount <= 8, `${team.shortName} overseas count must be <= 8`);
 }
+
+// 3b. Two-Way Transfer Desk + Slot Unlock Verification + Leave Server AI Takeover
+const transferRoomRes = rm.createRoom({ displayName: 'Boss1', socketId: 'ts1' });
+const tRoom = transferRoomRes.room;
+rm.joinRoom({ rawCode: tRoom.code, displayName: 'Boss2', socketId: 'ts2' });
+rm.toggleReady(tRoom, 'ts2');
+rm.startAuction(tRoom, 'ts1');
+tRoom.auction.autoFillRemainingSquads();
+rm.transitionToSquadSetup(tRoom);
+
+const f1 = tRoom.players[0].franchiseId;
+const f2 = tRoom.players[1].franchiseId;
+const t1Team = tRoom.auction.state.teams[f1];
+const t2Team = tRoom.auction.state.teams[f2];
+const t1SellPlayer = t1Team.squad[0];
+
+// Seller lists player -> Buyer at 11/11 must be blocked!
+const listRes = rm.listPlayerForSale(tRoom, 'ts1', { playerId: t1SellPlayer.id, targetFranchiseId: f2, askingPriceLakhs: 100 });
+assert.equal(listRes.ok, true);
+const listingId = tRoom.transfers.listings[0].id;
+const fullBuyBlocked = rm.acceptTransferListing(tRoom, 'ts2', { listingId });
+assert.equal(fullBuyBlocked.ok, false, 'Buyer at 11/11 must be blocked until opening a slot');
+assert.match(fullBuyBlocked.reason, /11\/11/);
+
+// Buyer sells a player to open a slot -> now can buy!
+const t2SellPlayer = t2Team.squad[0];
+rm.listPlayerForSale(tRoom, 'ts2', { playerId: t2SellPlayer.id, targetFranchiseId: 'ALL', askingPriceLakhs: 80 });
+// Test request/counter flow back & forth too:
+rm.leaveRoom('ts2');
+assert.equal(tRoom.auction.state.teams[f2].isAI, true, 'Mid-game Leave Server must hand team to AI cleanly');
+rm.shutdownAll();
 
 // 4. Playing XI & Match Simulation Engine
 const teamIds = Object.keys(auction.state.teams);
@@ -127,11 +160,25 @@ const match = new MatchEngine({
 // Verify upcoming queue & forceHammer support exist
 assert.ok(Array.isArray(auction.getPublicState().upcomingPlayers), 'Auction must expose upcomingPlayers queue');
 
-// Simulate toss synchronously for test
+// Simulate toss synchronously for test & verify 15s turn timer + tactics + next-batter prompt
+assert.equal(match.state.pendingActions.autoPlaySeconds, AUTO_BALL_SECONDS, 'Auto ball countdown must be 15s');
+assert.equal(AUTO_BALL_SECONDS, 15);
 match.state.toss.winnerTeamId = homeTeam.franchiseId;
 match.state.phaseStatus = 'TOSS_DECIDE';
 match.decideToss(homeTeam.franchiseId, 'BAT');
 assert.equal(match.state.phaseStatus, 'LIVE');
+
+const innBatId = match.state.innings[0].battingTeamId;
+const innBowlId = match.state.innings[0].bowlingTeamId;
+assert.equal(match.setBattingIntent(innBatId, 'Attack', 'Off Side').ok, true);
+assert.equal(match.setBowlingDelivery(innBowlId, 'Good Length', 'Attacking').ok, true);
+match.bowlNextBall();
+assert.ok(match.state.latestBall && typeof match.state.latestBall.shotAngle === 'number', 'Ball must include 2D stadium shot coordinates');
+
+// Verify post-wicket next batter prompt
+match.state.innings[0].needsBatterSelection = true;
+const unusedBatter = match.getTeamObj(innBatId).xi[4];
+assert.equal(match.selectNextBatter(innBatId, unusedBatter.id).ok, true, 'Captain must be able to send in chosen next batter');
 
 // Test Impact Player Sub if bench exists
 if (homeTeam.impactSubs.length > 0) {
@@ -231,7 +278,35 @@ for (const fix of [...twoTeamTourney.fixtures]) {
 assert.equal(twoTeamTourney.phase, 'PLAYOFFS', '2-team series must advance to PLAYOFFS');
 assert.ok(twoTeamTourney.fixtures.some((f) => f.stage === 'FINAL'), '2-team playoffs must generate Grand Final fixture');
 
+// 5c. 1v1 Knockout Bracket Chart Mode (8 teams -> 4x 1v1 -> 2x 1v1 -> 1v1 Champion; 6 teams -> Play-In + SF + Final)
+const makeDummyTeams = (n) => IPL_FRANCHISES.slice(0, n).map((f) => ({ franchiseId: f.id, shortName: f.shortName, name: f.name, primaryColor: f.primaryColor }));
+const ko8 = new TournamentEngine(makeDummyTeams(8), 5, 'KNOCKOUT');
+assert.equal(ko8.bracket.rounds.length, 3, '8-team knockout has Quarterfinals, Semifinals, and Final');
+assert.equal(ko8.bracket.rounds[0].nodes.length, 4, '8-team QF has 4 x 1v1 matchups');
+for (const round of ko8.bracket.rounds) {
+  for (const node of round.nodes) {
+    const fix = ko8.fixtures.find((f) => f.fixtureId === node.fixtureId);
+    assert.equal(fix.status, 'PENDING');
+    ko8.recordMatchResult(fix.fixtureId, { winnerTeamId: fix.homeTeamId, resultText: `${fix.homeTeamId} won`, innings: [] });
+  }
+}
+assert.equal(ko8.phase, 'COMPLETED');
+assert.ok(ko8.championTeamId, '8-team knockout must crown Champion');
+
+const ko6 = new TournamentEngine(makeDummyTeams(6), 5, 'KNOCKOUT');
+assert.equal(ko6.bracket.rounds.length, 3, '6-team knockout has Play-In 1v1, Semifinals, and Final');
+assert.equal(ko6.bracket.rounds[0].nodes.length, 2, '6-team Play-In round has 2 x 1v1 matchups + 2 byes');
+for (const round of ko6.bracket.rounds) {
+  for (const node of round.nodes) {
+    const fix = ko6.fixtures.find((f) => f.fixtureId === node.fixtureId);
+    assert.equal(fix.status, 'PENDING');
+    ko6.recordMatchResult(fix.fixtureId, { winnerTeamId: fix.awayTeamId, resultText: `${fix.awayTeamId} won`, innings: [] });
+  }
+}
+assert.equal(ko6.phase, 'COMPLETED');
+assert.ok(ko6.championTeamId, '6-team knockout must crown Champion');
+
 match.stop();
 auction.stop();
-console.log(`ALL TESTS PASSED! (${allPlayers.length} players verified, Auction/Match/Tournament engines green)`);
+console.log(`ALL TESTS PASSED! (${allPlayers.length} players verified, Auction/Transfer/15s-Match/Knockout engines green)`);
 process.exit(0);

@@ -1,16 +1,16 @@
 /**
- * Private-Room-Only Multiplayer Room Manager (Section 2)
+ * Private-Room-Only Multiplayer Room Manager
  * - Strictly private rooms accessed ONLY via unique 6-digit hyphenated code (X-X-X-X-X-X)
- * - No public lobby, no room browser, no matchmaking queue
- * - Supports 2 to 10 human players (and optional AI bots for remaining franchises)
- * - Handles session reconnection, host lock, kick, ready-up, custom state teams,
- *   auction lifecycle, Playing XI setup, single matches, Super Overs, and League Playoffs.
+ * - Lobby requires 2 to 10 real human players (zero lobby bots)
+ * - Enforces hard 11-player squad cap (MAX_SQUAD_SIZE = 11)
+ * - Atomic Two-Way Transfer Desk (Sell Listings + Buy Requests + Counter-Offers)
+ * - Persists up to 100 chat messages across all phases + explicit Leave Server AI takeover
  */
 
 import { v4 as uuidv4 } from 'uuid';
 import { IPL_FRANCHISES, CUSTOM_STATE_PRESETS } from './data/franchises.js';
 import { playerDb } from './db/importer.js';
-import { AuctionEngine } from './engine/auctionEngine.js';
+import { AuctionEngine, MAX_SQUAD_SIZE, MIN_BASE_RESERVE_LAKHS, formatLakhs, recomputeTeamCounters } from './engine/auctionEngine.js';
 import { MatchEngine, autoSelectPlayingXI } from './engine/matchEngine.js';
 import { TournamentEngine } from './engine/tournamentEngine.js';
 
@@ -31,7 +31,7 @@ export function normalizeRoomCode(raw) {
 export class RoomManager {
   constructor(io) {
     this.io = io;
-    this.rooms = new Map(); // code -> room
+    this.rooms = new Map();
   }
 
   createRoom({ displayName, socketId }) {
@@ -44,10 +44,11 @@ export class RoomManager {
       playerId,
       sessionToken,
       socketId,
-      displayName: (displayName || 'Host Manager').trim().slice(0, 24),
+      displayName: (displayName || 'Host').trim().slice(0, 24),
       isHost: true,
       ready: true,
       connected: true,
+      leftServer: false,
       franchiseId: defaultFranchise.id,
       customTeam: null
     };
@@ -57,25 +58,28 @@ export class RoomManager {
       phase: 'LOBBY', // LOBBY | AUCTION | SQUAD_SETUP | MATCH | TOURNAMENT
       locked: false,
       createdAt: Date.now(),
+      lastActivityAt: Date.now(),
       config: {
-        matchOvers: 20, // 5 | 10 | 20
-        startingPurseLakhs: 12500, // ₹125 Cr
-        minSquadSize: 11,
-        maxSquadSize: 20,
-        includeLegends: false,
+        matchOvers: 20,
+        startingPurseLakhs: 12500,
+        minSquadSize: MAX_SQUAD_SIZE,
+        maxSquadSize: MAX_SQUAD_SIZE,
+        includeLegends: true,
         impactPlayerRule: true,
         dewFactor: true,
-        poolScope: 'ipl_universe', // 'ipl_universe' | 'ipl_register_only'
-        mode: 'SINGLE_OR_LEAGUE' // 'SINGLE' | 'LEAGUE'
+        poolScope: 'ipl_universe'
       },
       players: [host],
-      chatMessages: [],
       kickedTokens: new Set(),
-      lastActivityAt: Date.now(),
+      chatMessages: [],
       franchises: [],
       playerPool: [],
       auction: null,
-      squadsSetup: {}, // franchiseId -> { xiIds, captainId, wkId, ready }
+      transfers: {
+        listings: [], // { id, playerId, playerName, primaryRole, isOverseas, overall, sellerFranchiseId, sellerShortName, targetFranchiseId ('ALL'|fid), priceLakhs, createdAt }
+        requests: []  // { id, playerId, playerName, primaryRole, isOverseas, overall, buyerFranchiseId, buyerShortName, sellerFranchiseId, sellerShortName, offerPriceLakhs, counterPriceLakhs, status ('PENDING'|'COUNTERED'), createdAt }
+      },
+      squadsSetup: {},
       match: null,
       activeFixtureId: null,
       tournament: null
@@ -111,11 +115,13 @@ export class RoomManager {
       isHost: false,
       ready: false,
       connected: true,
+      leftServer: false,
       franchiseId: availableFranchise.id,
       customTeam: null
     };
     room.players.push(player);
-    this.broadcastRoom(room);
+    room.lastActivityAt = Date.now();
+    this.addSystemChat(room, `${cleanName} joined the private table as ${availableFranchise.shortName}.`);
     return { room, player };
   }
 
@@ -124,11 +130,12 @@ export class RoomManager {
     if (!code || !this.rooms.has(code)) return { error: 'Room not found' };
     const room = this.rooms.get(code);
     if (room.kickedTokens.has(sessionToken)) return { error: 'You were removed from this room.' };
-    const player = room.players.find((p) => p.sessionToken === sessionToken);
+    const player = room.players.find((p) => p.sessionToken === sessionToken && !p.leftServer);
     if (!player) return { error: 'Session expired' };
 
     player.socketId = socketId;
     player.connected = true;
+    room.lastActivityAt = Date.now();
     this.broadcastRoom(room);
     return { room, player };
   }
@@ -136,15 +143,83 @@ export class RoomManager {
   handleDisconnect(socketId) {
     for (const room of this.rooms.values()) {
       const p = room.players.find((x) => x.socketId === socketId);
-      if (p) {
+      if (p && !p.leftServer) {
         p.connected = false;
         this.broadcastRoom(room);
       }
     }
   }
 
+  leaveRoom(socketId) {
+    for (const [code, room] of this.rooms.entries()) {
+      const idx = room.players.findIndex((x) => x.socketId === socketId);
+      if (idx === -1) continue;
+      const p = room.players[idx];
+      const wasHost = p.isHost;
+
+      if (room.phase === 'LOBBY') {
+        room.players.splice(idx, 1);
+        if (room.players.length === 0) {
+          this.rooms.delete(code);
+          return { ok: true };
+        }
+        if (wasHost) {
+          room.players[0].isHost = true;
+          room.players[0].ready = true;
+        }
+        this.addSystemChat(room, `${p.displayName} left the lobby.`);
+        this.broadcastRoom(room);
+        return { ok: true };
+      }
+
+      // Mid-game Leave Server: hand team to AI Manager so remaining friends never deadlock
+      p.leftServer = true;
+      p.connected = false;
+      p.socketId = null;
+      p.isHost = false;
+
+      if (wasHost) {
+        const nextHuman = room.players.find((x) => !x.leftServer);
+        if (nextHuman) {
+          nextHuman.isHost = true;
+        }
+      }
+
+      if (room.auction?.state?.teams?.[p.franchiseId]) {
+        const t = room.auction.state.teams[p.franchiseId];
+        t.isAI = true;
+        t.ownerName = `${p.displayName} (AI)`;
+        room.auction.scheduleAITakeoverBid();
+      }
+      if (room.squadsSetup?.[p.franchiseId]) {
+        room.squadsSetup[p.franchiseId].ready = true;
+      }
+      if (room.match) {
+        room.match.markTeamAI(p.franchiseId, true);
+      }
+
+      this.addSystemChat(room, `${p.displayName} left the server — AI Manager took over ${p.franchiseId}.`);
+      this.broadcastRoom(room);
+      return { ok: true };
+    }
+    return { ok: false };
+  }
+
   getPlayerBySocket(room, socketId) {
-    return room.players.find((p) => p.socketId === socketId);
+    return room.players.find((p) => p.socketId === socketId && !p.leftServer);
+  }
+
+  addSystemChat(room, text) {
+    room.chatMessages.push({
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      sender: 'SYSTEM',
+      teamShort: 'INFO',
+      teamColor: '#FACC15',
+      isSystem: true,
+      text: String(text || '').slice(0, 200),
+      timestamp: Date.now()
+    });
+    if (room.chatMessages.length > 100) room.chatMessages.shift();
   }
 
   updateConfig(room, socketId, patch) {
@@ -154,9 +229,9 @@ export class RoomManager {
     if (patch.startingPurseLakhs >= 5000 && patch.startingPurseLakhs <= 30000) {
       room.config.startingPurseLakhs = Number(patch.startingPurseLakhs);
     }
-    if (patch.maxSquadSize >= 11 && patch.maxSquadSize <= 25) {
-      room.config.maxSquadSize = Number(patch.maxSquadSize);
-    }
+    // Hard 11-player cap
+    room.config.minSquadSize = MAX_SQUAD_SIZE;
+    room.config.maxSquadSize = MAX_SQUAD_SIZE;
     if (typeof patch.includeLegends === 'boolean') room.config.includeLegends = patch.includeLegends;
     if (typeof patch.impactPlayerRule === 'boolean') room.config.impactPlayerRule = patch.impactPlayerRule;
     if (typeof patch.dewFactor === 'boolean') room.config.dewFactor = patch.dewFactor;
@@ -169,13 +244,18 @@ export class RoomManager {
   addChatMessage(room, socketId, text) {
     const p = this.getPlayerBySocket(room, socketId);
     if (!p || !text || !text.trim()) return;
+    const fMeta = p.customTeam || IPL_FRANCHISES.find((f) => f.id === p.franchiseId);
     room.chatMessages.push({
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       sender: p.displayName,
-      text: text.trim().slice(0, 140),
+      teamShort: fMeta?.shortName || p.franchiseId,
+      teamColor: fMeta?.primaryColor || '#FACC15',
+      isSystem: false,
+      text: text.trim().slice(0, 180),
       timestamp: Date.now()
     });
-    if (room.chatMessages.length > 60) room.chatMessages.shift();
+    if (room.chatMessages.length > 100) room.chatMessages.shift();
+    room.lastActivityAt = Date.now();
     this.broadcastRoom(room);
   }
 
@@ -239,6 +319,7 @@ export class RoomManager {
     if (removed.socketId) {
       this.io.to(removed.socketId).emit('kicked', { reason: 'Removed by host' });
     }
+    this.addSystemChat(room, `${removed.displayName} was removed by the host.`);
     this.broadcastRoom(room);
   }
 
@@ -257,7 +338,6 @@ export class RoomManager {
       return { ok: false, reason: `Waiting for ready-up: ${unready.map((u) => u.displayName).join(', ')}` };
     }
 
-    // Build franchise roster exclusively for real human managers (no AI bots)
     const franchises = [];
     for (const human of room.players) {
       if (human.customTeam) {
@@ -283,6 +363,7 @@ export class RoomManager {
       includeLegends: room.config.includeLegends,
       poolScope: room.config.poolScope
     });
+    room.transfers = { listings: [], requests: [] };
     room.phase = 'AUCTION';
     room.auction = new AuctionEngine(room, () => {
       if (room.auction?.state?.status === 'COMPLETED' && room.phase === 'AUCTION') {
@@ -292,8 +373,264 @@ export class RoomManager {
       }
     });
     room.auction.start();
+    this.addSystemChat(room, 'LIVE AUCTION STARTED! Cap is strictly 11 players per squad.');
     this.broadcastRoom(room);
     return { ok: true };
+  }
+
+  // =========================================================================
+  // Two-Way Player Transfer Desk (Sell Listings + Buy Requests + Counter-Offer)
+  // =========================================================================
+  canBuyerAcquirePlayer(room, buyerTeam, player, priceLakhs) {
+    if (!buyerTeam) return { ok: false, reason: 'Buyer team not found' };
+    if (buyerTeam.squad.length >= MAX_SQUAD_SIZE) {
+      return { ok: false, reason: 'Your squad is full (11/11). Sell a player to open a slot.' };
+    }
+    if (player.isOverseas && buyerTeam.overseasCount >= 8) {
+      return { ok: false, reason: 'Overseas limit reached (max 8 overseas players)' };
+    }
+    const price = Number(priceLakhs);
+    if (!Number.isInteger(price) || price < 10) {
+      return { ok: false, reason: 'Price must be an integer >= ₹10 L' };
+    }
+    const slotsAfter = Math.max(0, MAX_SQUAD_SIZE - (buyerTeam.squad.length + 1));
+    const minReserve = slotsAfter * MIN_BASE_RESERVE_LAKHS;
+    const maxAllowed = buyerTeam.purseRemaining - minReserve;
+    if (price > buyerTeam.purseRemaining) {
+      return { ok: false, reason: 'Insufficient purse balance' };
+    }
+    if (price > maxAllowed) {
+      return { ok: false, reason: `Purse reserve guard: keep ${formatLakhs(minReserve)} for remaining ${slotsAfter} slot(s)` };
+    }
+    return { ok: true, price };
+  }
+
+  executeAtomicTransfer(room, sellerFid, buyerFid, playerId, priceLakhs) {
+    const teams = room.auction?.state?.teams;
+    if (!teams) return { ok: false, reason: 'Teams unavailable' };
+    const seller = teams[sellerFid];
+    const buyer = teams[buyerFid];
+    if (!seller || !buyer || sellerFid === buyerFid) return { ok: false, reason: 'Invalid teams' };
+
+    const playerIdx = seller.squad.findIndex((p) => p.id === playerId);
+    if (playerIdx === -1) return { ok: false, reason: 'Seller no longer owns this player' };
+    const player = seller.squad[playerIdx];
+
+    const chk = this.canBuyerAcquirePlayer(room, buyer, player, priceLakhs);
+    if (!chk.ok) return chk;
+
+    // Atomic move
+    seller.squad.splice(playerIdx, 1);
+    const movedPlayer = {
+      ...player,
+      franchiseId: buyer.franchiseId,
+      currentOwner: buyer.shortName,
+      squadMembership: buyer.name,
+      soldPrice: chk.price,
+      auctionStatus: 'transferred'
+    };
+    buyer.squad.push(movedPlayer);
+    buyer.purseRemaining -= chk.price;
+    seller.purseRemaining += chk.price;
+    recomputeTeamCounters(seller);
+    recomputeTeamCounters(buyer);
+
+    // Clear all pending listings & requests involving this player
+    room.transfers.listings = room.transfers.listings.filter((l) => l.playerId !== playerId);
+    room.transfers.requests = room.transfers.requests.filter((r) => r.playerId !== playerId);
+
+    // Refresh SquadSetup if active so traded players stay synchronized
+    if (room.phase === 'SQUAD_SETUP') {
+      for (const t of [seller, buyer]) {
+        const auto = autoSelectPlayingXI(t.squad);
+        room.squadsSetup[t.franchiseId] = {
+          franchiseId: t.franchiseId,
+          xiIds: auto ? auto.xiIds : t.squad.slice(0, 11).map((x) => x.id),
+          captainId: auto ? auto.captainId : t.squad[0]?.id,
+          wkId: auto ? auto.wkId : t.squad[0]?.id,
+          ready: Boolean(t.isAI)
+        };
+      }
+    }
+
+    this.addSystemChat(room, `TRANSFER: ${seller.shortName} sold ${movedPlayer.fullName} to ${buyer.shortName} for ${formatLakhs(chk.price)}.`);
+    room.lastActivityAt = Date.now();
+    this.broadcastRoom(room);
+    return { ok: true };
+  }
+
+  listPlayerForSale(room, socketId, { playerId, targetFranchiseId = 'ALL', askingPriceLakhs }) {
+    const p = this.getPlayerBySocket(room, socketId);
+    const teams = room.auction?.state?.teams;
+    if (!p || !teams || !['AUCTION', 'SQUAD_SETUP'].includes(room.phase)) {
+      return { ok: false, reason: 'Transfers only allowed during Auction or Squad Transfer Window' };
+    }
+    const seller = teams[p.franchiseId];
+    const owned = seller?.squad.find((x) => x.id === playerId);
+    if (!owned) return { ok: false, reason: 'You do not own this player' };
+    const price = Math.round(Number(askingPriceLakhs));
+    if (!Number.isFinite(price) || price < 10) return { ok: false, reason: 'Asking price must be at least ₹10 L' };
+    if (targetFranchiseId !== 'ALL' && (!teams[targetFranchiseId] || targetFranchiseId === p.franchiseId)) {
+      return { ok: false, reason: 'Invalid target franchise' };
+    }
+
+    room.transfers.listings = room.transfers.listings.filter((l) => !(l.playerId === playerId && l.sellerFranchiseId === seller.franchiseId));
+    const listing = {
+      id: `lst_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      playerId: owned.id,
+      playerName: owned.fullName,
+      primaryRole: owned.primaryRole,
+      isOverseas: owned.isOverseas,
+      overall: owned.ratings?.overall || 75,
+      sellerFranchiseId: seller.franchiseId,
+      sellerShortName: seller.shortName,
+      targetFranchiseId,
+      priceLakhs: price,
+      createdAt: Date.now()
+    };
+    room.transfers.listings.unshift(listing);
+    const tgtLabel = targetFranchiseId === 'ALL' ? 'Open Market' : teams[targetFranchiseId].shortName;
+    this.addSystemChat(room, `LISTED: ${seller.shortName} put ${owned.fullName} on transfer (${tgtLabel}) for ${formatLakhs(price)}.`);
+    this.broadcastRoom(room);
+
+    // If targeted to an AI takeover team, evaluate in 2s
+    if (targetFranchiseId !== 'ALL' && teams[targetFranchiseId]?.isAI) {
+      setTimeout(() => {
+        const currentListing = room.transfers.listings.find((l) => l.id === listing.id);
+        const aiBuyer = teams[targetFranchiseId];
+        if (!currentListing || !aiBuyer) return;
+        const fairVal = Math.max(owned.basePrice, (owned.ratings?.overall || 75) * 6);
+        const chk = this.canBuyerAcquirePlayer(room, aiBuyer, owned, currentListing.priceLakhs);
+        if (chk.ok && currentListing.priceLakhs <= fairVal * 1.25) {
+          this.executeAtomicTransfer(room, seller.franchiseId, aiBuyer.franchiseId, owned.id, currentListing.priceLakhs);
+        } else {
+          room.transfers.listings = room.transfers.listings.filter((l) => l.id !== currentListing.id);
+          this.addSystemChat(room, `DECLINED: ${aiBuyer.shortName} (AI) declined transfer offer for ${owned.fullName}.`);
+          this.broadcastRoom(room);
+        }
+      }, 2000);
+    }
+
+    return { ok: true };
+  }
+
+  acceptTransferListing(room, socketId, { listingId }) {
+    const p = this.getPlayerBySocket(room, socketId);
+    if (!p) return { ok: false, reason: 'Player not found' };
+    const listing = room.transfers.listings.find((l) => l.id === listingId);
+    if (!listing) return { ok: false, reason: 'Listing no longer available' };
+    if (listing.sellerFranchiseId === p.franchiseId) return { ok: false, reason: 'Cannot buy your own listing' };
+    if (listing.targetFranchiseId !== 'ALL' && listing.targetFranchiseId !== p.franchiseId) {
+      return { ok: false, reason: 'This private offer is for another team' };
+    }
+    return this.executeAtomicTransfer(room, listing.sellerFranchiseId, p.franchiseId, listing.playerId, listing.priceLakhs);
+  }
+
+  declineOrCancelListing(room, socketId, { listingId }) {
+    const p = this.getPlayerBySocket(room, socketId);
+    if (!p) return { ok: false };
+    const idx = room.transfers.listings.findIndex((l) => l.id === listingId);
+    if (idx === -1) return { ok: false };
+    const l = room.transfers.listings[idx];
+    if (l.sellerFranchiseId !== p.franchiseId && l.targetFranchiseId !== p.franchiseId) {
+      return { ok: false, reason: 'Not authorized' };
+    }
+    room.transfers.listings.splice(idx, 1);
+    this.broadcastRoom(room);
+    return { ok: true };
+  }
+
+  requestPlayerTransfer(room, socketId, { sellerFranchiseId, playerId, offerPriceLakhs }) {
+    const p = this.getPlayerBySocket(room, socketId);
+    const teams = room.auction?.state?.teams;
+    if (!p || !teams || !['AUCTION', 'SQUAD_SETUP'].includes(room.phase)) {
+      return { ok: false, reason: 'Transfer requests unavailable right now' };
+    }
+    const buyer = teams[p.franchiseId];
+    const seller = teams[sellerFranchiseId];
+    if (!buyer || !seller || buyer.franchiseId === seller.franchiseId) return { ok: false, reason: 'Invalid target team' };
+    const targetPlayer = seller.squad.find((x) => x.id === playerId);
+    if (!targetPlayer) return { ok: false, reason: 'Player not in target squad' };
+
+    const chk = this.canBuyerAcquirePlayer(room, buyer, targetPlayer, Math.round(Number(offerPriceLakhs)));
+    if (!chk.ok) return chk;
+
+    const reqObj = {
+      id: `req_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      playerId: targetPlayer.id,
+      playerName: targetPlayer.fullName,
+      primaryRole: targetPlayer.primaryRole,
+      isOverseas: targetPlayer.isOverseas,
+      overall: targetPlayer.ratings?.overall || 75,
+      buyerFranchiseId: buyer.franchiseId,
+      buyerShortName: buyer.shortName,
+      sellerFranchiseId: seller.franchiseId,
+      sellerShortName: seller.shortName,
+      offerPriceLakhs: chk.price,
+      counterPriceLakhs: null,
+      status: 'PENDING',
+      createdAt: Date.now()
+    };
+    room.transfers.requests.unshift(reqObj);
+    this.addSystemChat(room, `REQUEST: ${buyer.shortName} offered ${formatLakhs(chk.price)} to ${seller.shortName} for ${targetPlayer.fullName}.`);
+    this.broadcastRoom(room);
+
+    // If seller is AI-controlled (after Leave Server), evaluate within 2s
+    if (seller.isAI) {
+      setTimeout(() => {
+        const liveReq = room.transfers.requests.find((r) => r.id === reqObj.id);
+        if (!liveReq || liveReq.status !== 'PENDING') return;
+        const fairVal = Math.max(targetPlayer.soldPrice || targetPlayer.basePrice, (targetPlayer.ratings?.overall || 75) * 6);
+        if (seller.squad.length > 1 && liveReq.offerPriceLakhs >= fairVal * 0.95) {
+          this.executeAtomicTransfer(room, seller.franchiseId, buyer.franchiseId, targetPlayer.id, liveReq.offerPriceLakhs);
+        } else {
+          room.transfers.requests = room.transfers.requests.filter((r) => r.id !== liveReq.id);
+          this.addSystemChat(room, `DECLINED: ${seller.shortName} (AI) rejected bid for ${targetPlayer.fullName}.`);
+          this.broadcastRoom(room);
+        }
+      }, 2000);
+    }
+
+    return { ok: true };
+  }
+
+  respondTransferRequest(room, socketId, { requestId, action, counterPriceLakhs }) {
+    const p = this.getPlayerBySocket(room, socketId);
+    if (!p) return { ok: false, reason: 'Player not found' };
+    const reqObj = room.transfers.requests.find((r) => r.id === requestId);
+    if (!reqObj) return { ok: false, reason: 'Request expired or already handled' };
+
+    if (action === 'ACCEPT') {
+      if (reqObj.status === 'PENDING' && reqObj.sellerFranchiseId === p.franchiseId) {
+        return this.executeAtomicTransfer(room, reqObj.sellerFranchiseId, reqObj.buyerFranchiseId, reqObj.playerId, reqObj.offerPriceLakhs);
+      }
+      if (reqObj.status === 'COUNTERED' && reqObj.buyerFranchiseId === p.franchiseId) {
+        return this.executeAtomicTransfer(room, reqObj.sellerFranchiseId, reqObj.buyerFranchiseId, reqObj.playerId, reqObj.counterPriceLakhs);
+      }
+      return { ok: false, reason: 'Not authorized to accept this offer' };
+    }
+
+    if (action === 'COUNTER') {
+      if (reqObj.sellerFranchiseId !== p.franchiseId) return { ok: false, reason: 'Only seller can counter-offer' };
+      const cp = Math.round(Number(counterPriceLakhs));
+      if (!Number.isInteger(cp) || cp < 10) return { ok: false, reason: 'Invalid counter price' };
+      reqObj.counterPriceLakhs = cp;
+      reqObj.status = 'COUNTERED';
+      this.addSystemChat(room, `COUNTER-OFFER: ${reqObj.sellerShortName} countered ${reqObj.buyerShortName} at ${formatLakhs(cp)} for ${reqObj.playerName}.`);
+      this.broadcastRoom(room);
+      return { ok: true };
+    }
+
+    if (action === 'DECLINE') {
+      if (reqObj.sellerFranchiseId !== p.franchiseId && reqObj.buyerFranchiseId !== p.franchiseId) {
+        return { ok: false, reason: 'Not authorized' };
+      }
+      room.transfers.requests = room.transfers.requests.filter((r) => r.id !== requestId);
+      this.broadcastRoom(room);
+      return { ok: true };
+    }
+
+    return { ok: false, reason: 'Unknown action' };
   }
 
   transitionToSquadSetup(room) {
@@ -307,7 +644,7 @@ export class RoomManager {
         xiIds: auto ? auto.xiIds : t.squad.slice(0, 11).map((p) => p.id),
         captainId: auto ? auto.captainId : t.squad[0]?.id,
         wkId: auto ? auto.wkId : t.squad[0]?.id,
-        ready: false
+        ready: Boolean(t.isAI)
       };
     }
     this.broadcastRoom(room);
@@ -318,10 +655,13 @@ export class RoomManager {
     if (!player || room.phase !== 'SQUAD_SETUP') return { ok: false, reason: 'Invalid phase' };
     const team = room.auction.state.teams[player.franchiseId];
     if (!team) return { ok: false, reason: 'Team not found' };
+    if (team.squad.length < MAX_SQUAD_SIZE) {
+      return { ok: false, reason: `Squad has ${team.squad.length}/11 players. Fill your 11th slot via Transfer Desk or Quick-Fill first.` };
+    }
 
     const validIds = new Set(team.squad.map((p) => p.id));
     const filteredXI = (xiIds || []).filter((id) => validIds.has(id));
-    if (filteredXI.length !== Math.min(11, team.squad.length)) {
+    if (filteredXI.length !== MAX_SQUAD_SIZE) {
       return { ok: false, reason: 'Playing XI must have 11 players from your squad' };
     }
     const xiPlayers = filteredXI.map((id) => team.squad.find((p) => p.id === id));
@@ -344,8 +684,8 @@ export class RoomManager {
   buildMatchTeamObj(room, franchiseId) {
     const team = room.auction.state.teams[franchiseId];
     const setup = room.squadsSetup[franchiseId];
-    const xi = setup.xiIds.map((id) => team.squad.find((p) => p.id === id)).filter(Boolean);
-    const xiSet = new Set(setup.xiIds);
+    const xi = (setup?.xiIds || []).map((id) => team.squad.find((p) => p.id === id)).filter(Boolean);
+    const xiSet = new Set(xi.map((p) => p.id));
     const impactSubs = team.squad.filter((p) => !xiSet.has(p.id)).slice(0, 4);
     return {
       franchiseId: team.franchiseId,
@@ -355,11 +695,11 @@ export class RoomManager {
       secondaryColor: team.secondaryColor,
       venue: team.venue,
       pitchProfile: team.pitchProfile,
-      isAI: team.isAI,
+      isAI: Boolean(team.isAI),
       xi,
       impactSubs,
-      captainId: setup.captainId,
-      wkId: setup.wkId
+      captainId: setup?.captainId || xi[0]?.id,
+      wkId: setup?.wkId || xi[0]?.id
     };
   }
 
@@ -372,10 +712,16 @@ export class RoomManager {
     const aId = awayFranchiseId || room.players[1]?.franchiseId || teams.find((id) => id !== hId);
     if (!hId || !aId || hId === aId) return { ok: false, reason: 'Select two different teams' };
 
+    const homeRaw = room.auction.state.teams[hId];
+    const awayRaw = room.auction.state.teams[aId];
+    if (homeRaw.squad.length < MAX_SQUAD_SIZE || awayRaw.squad.length < MAX_SQUAD_SIZE) {
+      return { ok: false, reason: `All competing teams must hold 11 players (${homeRaw.shortName}: ${homeRaw.squad.length}/11, ${awayRaw.shortName}: ${awayRaw.squad.length}/11). Use Quick-Fill or Transfers.` };
+    }
+
     const homeTeam = this.buildMatchTeamObj(room, hId);
     const awayTeam = this.buildMatchTeamObj(room, aId);
-    if (homeTeam.xi.length < 2 || awayTeam.xi.length < 2) {
-      return { ok: false, reason: 'Each playing team needs at least 2 players in its squad/XI before starting a match.' };
+    if (homeTeam.xi.length < MAX_SQUAD_SIZE || awayTeam.xi.length < MAX_SQUAD_SIZE) {
+      return { ok: false, reason: 'Each playing team must lock a full 11-player XI before match start.' };
     }
 
     if (room.match) room.match.stop();
@@ -396,6 +742,7 @@ export class RoomManager {
       }
     });
 
+    this.addSystemChat(room, `MATCH LIVE: ${homeTeam.shortName} vs ${awayTeam.shortName} at ${homeTeam.venue}!`);
     this.broadcastRoom(room);
     return { ok: true };
   }
@@ -421,12 +768,17 @@ export class RoomManager {
     this.rooms.clear();
   }
 
-  startLeagueTournament(room, socketId) {
+  startLeagueTournament(room, socketId, mode = 'LEAGUE') {
     const host = this.getPlayerBySocket(room, socketId);
     if (!host || !host.isHost) return { ok: false, reason: 'Only host can start tournament' };
     const teamsList = Object.values(room.auction.state.teams);
-    room.tournament = new TournamentEngine(teamsList, room.config.matchOvers);
+    const incomplete = teamsList.find((t) => t.squad.length < MAX_SQUAD_SIZE);
+    if (incomplete) {
+      return { ok: false, reason: `${incomplete.shortName} has ${incomplete.squad.length}/11 players. All teams need 11 players first.` };
+    }
+    room.tournament = new TournamentEngine(teamsList, room.config.matchOvers, mode);
     room.phase = 'TOURNAMENT';
+    this.addSystemChat(room, mode === 'KNOCKOUT' ? '1v1 KNOCKOUT BRACKET GENERATED (Random Draw)!' : 'IPL LEAGUE & PLAYOFFS SCHEDULE GENERATED!');
     this.broadcastRoom(room);
     return { ok: true };
   }
@@ -435,7 +787,9 @@ export class RoomManager {
     const host = this.getPlayerBySocket(room, socketId);
     if (!host || !host.isHost || !room.tournament) return { ok: false };
     const fix = room.tournament.fixtures.find((f) => f.fixtureId === fixtureId);
-    if (!fix || fix.status === 'COMPLETED') return { ok: false };
+    if (!fix || fix.status !== 'PENDING' || !fix.homeTeamId || !fix.awayTeamId) {
+      return { ok: false, reason: 'Fixture is waiting on earlier round results' };
+    }
     room.activeFixtureId = fixtureId;
     return this.startSingleMatch(room, socketId, {
       homeFranchiseId: fix.homeTeamId,
@@ -467,22 +821,61 @@ export class RoomManager {
     this.broadcastRoom(room);
   }
 
+  returnToLobby(room, socketId) {
+    const host = this.getPlayerBySocket(room, socketId);
+    if (!host || !host.isHost) return;
+    if (room.auction) { room.auction.stop(); room.auction = null; }
+    if (room.match) { room.match.stop(); room.match = null; }
+    room.tournament = null;
+    room.activeFixtureId = null;
+    room.squadsSetup = {};
+    room.transfers = { listings: [], requests: [] };
+    room.phase = 'LOBBY';
+    for (const p of room.players) {
+      p.ready = p.isHost;
+    }
+    this.addSystemChat(room, 'Host returned the table to Lobby for a fresh Auction.');
+    this.broadcastRoom(room);
+  }
+
+  quickFillMyTeam(room, socketId) {
+    const p = this.getPlayerBySocket(room, socketId);
+    if (!p || !room.auction) return { ok: false, reason: 'Auction state missing' };
+    const res = room.auction.quickFillTeam(p.franchiseId);
+    if (res.ok && room.phase === 'SQUAD_SETUP') {
+      const t = room.auction.state.teams[p.franchiseId];
+      const auto = autoSelectPlayingXI(t.squad);
+      room.squadsSetup[p.franchiseId] = {
+        franchiseId: p.franchiseId,
+        xiIds: auto ? auto.xiIds : t.squad.slice(0, 11).map((x) => x.id),
+        captainId: auto ? auto.captainId : t.squad[0]?.id,
+        wkId: auto ? auto.wkId : t.squad[0]?.id,
+        ready: false
+      };
+      this.broadcastRoom(room);
+    }
+    return res;
+  }
+
   getPublicRoomState(room) {
     return {
       code: room.code,
       phase: room.phase,
       locked: room.locked,
       config: room.config,
-      players: room.players.map((p) => ({
-        playerId: p.playerId,
-        displayName: p.displayName,
-        isHost: p.isHost,
-        ready: p.ready,
-        connected: p.connected,
-        franchiseId: p.franchiseId,
-        customTeam: p.customTeam
-      })),
+      players: room.players
+        .filter((p) => !p.leftServer)
+        .map((p) => ({
+          playerId: p.playerId,
+          displayName: p.displayName,
+          isHost: p.isHost,
+          ready: p.ready,
+          connected: p.connected,
+          franchiseId: p.franchiseId,
+          customTeam: p.customTeam
+        })),
       auction: room.auction ? room.auction.getPublicState() : null,
+      transfers: room.transfers,
       squadsSetup: room.squadsSetup,
       match: room.match ? room.match.getPublicState() : null,
       activeFixtureId: room.activeFixtureId,

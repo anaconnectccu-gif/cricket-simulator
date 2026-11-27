@@ -1,12 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Volume2, VolumeX, FastForward, Zap, RotateCcw, Trophy, Award, Flame, ShieldAlert, ArrowLeftRight, Droplets } from 'lucide-react';
+import { Volume2, VolumeX, FastForward, Zap, RotateCcw, Trophy, Award, Flame, ShieldAlert, ArrowLeftRight, Droplets, Home } from 'lucide-react';
 import { socket, ballBadgeClass, speakCommentary } from '../utils/formatters.js';
 import { sfx } from '../utils/sfx.js';
+import Stadium2D from './Stadium2D.jsx';
 
-const BATTING_INTENTS = ['Defensive', 'Balanced', 'Attacking', 'All-Out Slog'];
-const BOWLING_DELIVERIES = ['Good Length', 'Yorker', 'Bouncer', 'Slower Ball / Flighted Spin'];
+const BATTING_INTENTS = ['Defensive', 'Push & Rotate', 'Balanced', 'Attack', 'Slog'];
+const BATTING_ZONES = ['Balanced', 'Off Side', 'Straight', 'Leg Side'];
+const PACE_DELIVERIES = ['Good Length', 'Yorker', 'Bouncer', 'Slower Ball', 'Outswinger', 'Inswinger'];
+const SPIN_DELIVERIES = ['Stock Ball', 'Flighted', 'Arm Ball', 'Googly / Doosra', 'Quicker One'];
+const FIELD_PRESETS = ['Attacking', 'Balanced', 'Defensive'];
 
-export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
+function isSpinnerStyle(style = '') {
+  const s = String(style).toLowerCase();
+  return s.includes('spin') || s.includes('orthodox') || s.includes('legbreak') || s.includes('offbreak') || s.includes('googly') || s.includes('chinaman');
+}
+
+export default function MatchArena({ roomState, playerId, sfxEnabled = true, deviceMode = 'auto' }) {
   const match = roomState.match;
   const me = roomState.players.find((p) => p.playerId === playerId);
   const myFranchiseId = me?.franchiseId;
@@ -15,6 +24,7 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
   const [ttsEnabled, setTtsEnabled] = useState(false);
   const [activeTab, setActiveTab] = useState('LIVE'); // LIVE | SCORECARD | ANALYTICS
   const [bowlerErr, setBowlerErr] = useState('');
+  const [batterErr, setBatterErr] = useState('');
   const [tossErr, setTossErr] = useState('');
   const [tossBusy, setTossBusy] = useState(false);
   const [showImpactModal, setShowImpactModal] = useState(false);
@@ -50,11 +60,11 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
     const { toss, homeTeam, awayTeam } = match;
     const callerTeam = toss.callerTeamId === homeTeam.franchiseId ? homeTeam : awayTeam;
     const winnerTeam = toss.winnerTeamId === homeTeam.franchiseId ? homeTeam : awayTeam;
-    const amCaller = myFranchiseId === toss.callerTeamId;
-    const amWinner = myFranchiseId === toss.winnerTeamId;
+    const amCaller = myFranchiseId === toss.callerTeamId || (isHost && callerTeam?.isAI);
+    const amWinner = myFranchiseId === toss.winnerTeamId || (isHost && winnerTeam?.isAI);
 
     return (
-      <div className="max-w-3xl mx-auto p-4 md:p-8">
+      <div className="max-w-3xl mx-auto p-4 md:p-8 pb-24">
         <div className="bg-[#131A2A] border border-slate-800 rounded-3xl p-6 md:p-8 text-center space-y-6 shadow-2xl">
           <div className="text-xs font-bold uppercase tracking-widest text-amber-400">
             {match.isSuperOver ? 'SUPER OVER COIN TOSS' : 'PRE-MATCH OFFICIAL COIN TOSS'} • {match.venue}
@@ -76,8 +86,7 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
             </div>
           </div>
 
-          {/* 2D Animated Coin */}
-          <div className="py-4 flex justify-center">
+          <div className="py-3 flex justify-center">
             <div
               className={`w-28 h-28 rounded-full border-4 border-amber-300 bg-gradient-to-br from-amber-300 via-amber-400 to-amber-600 flex items-center justify-center shadow-xl shadow-amber-500/20 ${
                 match.phaseStatus === 'TOSS_FLIPPING' ? 'animate-coin-flip' : ''
@@ -189,12 +198,14 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
   const inn = match.innings[match.currentInningsNum - 1] || match.innings[0];
   const inn1 = match.innings[0];
   const inn2 = match.innings[1];
+  const batTeam = inn.battingTeamId === match.homeTeam.franchiseId ? match.homeTeam : match.awayTeam;
   const bowlTeam = inn.bowlingTeamId === match.homeTeam.franchiseId ? match.homeTeam : match.awayTeam;
   const myMatchTeam = myFranchiseId === match.homeTeam.franchiseId ? match.homeTeam : myFranchiseId === match.awayTeam.franchiseId ? match.awayTeam : null;
 
   const striker = inn.battersStats[inn.strikerId];
   const nonStriker = inn.battersStats[inn.nonStrikerId];
   const currentBowler = inn.bowlersStats[inn.currentBowlerId];
+  const currentPartnership = inn.partnerships?.[inn.partnerships.length - 1];
 
   const crr = inn.legalBalls > 0 ? ((inn.runs / inn.legalBalls) * 6).toFixed(2) : '0.00';
   const ballsLeft = match.totalOvers * 6 - inn.legalBalls;
@@ -205,6 +216,9 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
   const amBowling = myFranchiseId === inn.bowlingTeamId;
   const latest = match.latestBall;
 
+  const deliveryOptions = isSpinnerStyle(currentBowler?.bowlingStyle) ? SPIN_DELIVERIES : PACE_DELIVERIES;
+  const isStacked = deviceMode === 'mobile';
+
   const canUseImpactSub =
     match.impactPlayerRule &&
     match.phaseStatus === 'LIVE' &&
@@ -213,7 +227,7 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
     (myMatchTeam.impactSubs?.length || 0) > 0;
 
   return (
-    <div className="max-w-7xl mx-auto p-3 md:p-5 space-y-4 pb-24">
+    <div className="p-3 md:p-4 space-y-4 pb-24">
       {/* Broadcast Lower-Third / Top Score Strip */}
       <div
         className={`bg-[#131A2A] border border-slate-800 rounded-2xl p-4 shadow-xl transition ${
@@ -221,7 +235,6 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
         }`}
       >
         <div className="flex flex-wrap items-center justify-between gap-4">
-          {/* Score Display */}
           <div className="flex items-center gap-3.5">
             <div className="w-12 h-12 rounded-xl flex items-center justify-center font-black text-sm text-slate-950 shrink-0" style={{ backgroundColor: inn.battingColor }}>
               {inn.battingShortName}
@@ -245,25 +258,30 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
                   </span>
                 )}
               </div>
-              <div className="text-xs text-slate-400 flex flex-wrap items-center gap-2.5 mt-0.5">
+              <div className="text-xs text-slate-400 flex flex-wrap items-center gap-2 mt-0.5">
                 <span>CRR: <strong className="text-white font-mono-num">{crr}</strong></span>
                 {inn.target && (
                   <>
                     <span>•</span>
                     <span>Target: <strong className="text-amber-300 font-mono-num">{inn.target}</strong></span>
                     <span>•</span>
-                    <span className="text-emerald-300 font-semibold">Need {runsNeeded} off {ballsLeft}b (RRR {rrr})</span>
+                    <span className="text-emerald-300 font-semibold">{inn.battingShortName} need {runsNeeded} off {ballsLeft}b (RRR {rrr})</span>
+                  </>
+                )}
+                {currentPartnership && (
+                  <>
+                    <span>•</span>
+                    <span>P&apos;ship: <strong className="text-slate-200 font-mono-num">{currentPartnership.runs}({currentPartnership.balls})</strong></span>
                   </>
                 )}
                 <span>•</span>
                 <span>DRS: <strong className="text-sky-300 font-mono-num">{inn.drsReviewsLeft}</strong></span>
                 <span>•</span>
-                <span className="truncate max-w-[200px]">{(match.venue || '').split(',')[0]}</span>
+                <span className="truncate max-w-[180px]">{(match.venue || '').split(',')[0]}</span>
               </div>
             </div>
           </div>
 
-          {/* Last 12 Balls + Controls */}
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-1 flex-wrap">
               {inn.recentBalls.map((b, i) => (
@@ -295,7 +313,6 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
           </div>
         </div>
 
-        {/* Win Probability Meter */}
         <div className="mt-3 pt-3 border-t border-slate-800/80">
           <div className="flex justify-between text-[11px] font-bold mb-1">
             <span style={{ color: match.homeTeam.primaryColor }}>{match.homeTeam.shortName} {inn.winProbabilityHome}%</span>
@@ -342,12 +359,12 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
         </div>
       )}
 
-      {/* Post-Match Result Banner */}
+      {/* Post-Match Presentation Banner */}
       {match.phaseStatus === 'COMPLETED' && (
         <div className="bg-gradient-to-r from-amber-500/20 via-emerald-500/15 to-sky-500/20 border border-amber-400/40 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="text-xs font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
-              <Trophy className="w-4 h-4" /> MATCH RESULT
+              <Trophy className="w-4 h-4" /> POST-MATCH PRESENTATION
             </div>
             <div className="text-2xl font-black text-white">{match.resultText}</div>
             {match.playerOfTheMatch && (
@@ -373,23 +390,29 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
                 onClick={() => socket.emit('start_match', { homeFranchiseId: match.homeTeam.franchiseId, awayFranchiseId: match.awayTeam.franchiseId })}
                 className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs flex items-center gap-1.5 cursor-pointer"
               >
-                <RotateCcw className="w-4 h-4" /> Quick Rematch
+                <RotateCcw className="w-4 h-4" /> Rematch
               </button>
               {roomState.tournament ? (
                 <button
                   onClick={() => socket.emit('return_tournament')}
                   className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs cursor-pointer"
                 >
-                  Back to League Table
+                  Back to Tournament
                 </button>
               ) : (
                 <button
                   onClick={() => socket.emit('return_squad_setup')}
                   className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-bold text-xs cursor-pointer"
                 >
-                  Back to Squad Setup
+                  Squad &amp; Transfers
                 </button>
               )}
+              <button
+                onClick={() => socket.emit('return_lobby')}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold text-xs flex items-center gap-1 cursor-pointer"
+              >
+                <Home className="w-3.5 h-3.5" /> New Auction
+              </button>
             </div>
           )}
         </div>
@@ -397,12 +420,12 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
 
       {match.phaseStatus === 'INNINGS_BREAK' && (
         <div className="bg-amber-500/15 border border-amber-400/40 rounded-2xl p-4 text-center text-sm font-bold text-amber-200 animate-pulse">
-          Innings Break! Second innings starting momentarily...
+          Innings Break! Target: {inn1.runs + 1} runs. Second innings starting momentarily...
         </div>
       )}
 
       {/* Navigation Tabs */}
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
         {['LIVE', 'SCORECARD', 'ANALYTICS'].map((t) => (
           <button
             key={t}
@@ -411,72 +434,102 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
               activeTab === t ? 'bg-amber-400 text-slate-950' : 'bg-[#131A2A] text-slate-300 border border-slate-800'
             }`}
           >
-            {t === 'LIVE' ? 'Live Match Center' : t === 'SCORECARD' ? 'Full Scorecard' : '2D Wagon Wheel, Manhattan & Worm'}
+            {t === 'LIVE' ? 'Live 2D Stadium & Controls' : t === 'SCORECARD' ? 'Full Scorecard' : 'Wagon Wheel & Charts'}
           </button>
         ))}
       </div>
 
       {/* TAB 1: LIVE MATCH CENTER */}
       {activeTab === 'LIVE' && (
-        <div className="grid lg:grid-cols-12 gap-4">
-          {/* Left: Pitch Visual + Active Batters/Bowler + Tactical Controls */}
-          <div className="lg:col-span-7 space-y-4">
-            {/* Minimalist 2D Pitch & Crease Indicator */}
-            <div className="bg-[#131A2A] border border-slate-800 rounded-2xl p-4 space-y-4">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-400">2D Pitch &amp; Matchup View</span>
+        <div className={`grid ${isStacked ? 'grid-cols-1' : 'lg:grid-cols-12'} gap-4`}>
+          <div className={`${isStacked ? '' : 'lg:col-span-7'} space-y-4`}>
+            {/* 2D Live Cricket Stadium */}
+            <Stadium2D match={match} inn={inn} latest={latest} />
+
+            {/* Active Matchup Attribute HUD */}
+            <div className="bg-[#131A2A] border border-slate-800 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold uppercase tracking-wider text-slate-400">Active Matchup Stats</span>
                 {match.phaseStatus === 'LIVE' && (
-                  <span className="text-xs font-mono-num text-amber-300">Auto-bowl in {match.pendingActions.autoPlaySeconds}s</span>
+                  <span className="font-mono-num text-amber-300 font-bold">Auto-action in {match.pendingActions.autoPlaySeconds}s</span>
                 )}
               </div>
 
-              <div className="relative h-28 rounded-2xl bg-gradient-to-r from-emerald-950/80 via-emerald-900/60 to-emerald-950/80 border border-emerald-700/40 flex items-center justify-between px-6 overflow-hidden">
-                <div className="absolute inset-y-4 left-12 right-12 bg-[#C8AD7F]/20 border border-[#C8AD7F]/35 rounded-lg" />
-                <div className="relative z-10 text-left">
-                  <div className="text-[10px] uppercase text-emerald-300 font-bold">Striker</div>
-                  <div className="text-sm font-black text-white">{striker?.fullName} *</div>
-                  <div className="text-xs font-mono-num text-amber-300">{striker?.runs} ({striker?.balls}) • SR {striker?.sr}</div>
-                </div>
-                <div className="relative z-10 text-center">
-                  <div className={`w-12 h-12 rounded-full border-2 flex items-center justify-center font-black text-base font-mono-num mx-auto ${ballBadgeClass(latest?.badge || '0')}`}>
-                    {latest?.badge || '•'}
-                  </div>
-                  <div className="text-[10px] text-slate-300 mt-1">{latest?.overBall ? `Ball ${latest.overBall}` : 'Ready'}</div>
-                </div>
-                <div className="relative z-10 text-right">
-                  <div className="text-[10px] uppercase text-sky-300 font-bold">Bowler</div>
-                  <div className="text-sm font-black text-white">{currentBowler?.fullName}</div>
-                  <div className="text-xs font-mono-num text-slate-200">{currentBowler?.wickets}/{currentBowler?.runs} ({currentBowler?.overs}) • Ec {currentBowler?.economy}</div>
-                </div>
-              </div>
-
-              {/* Active Batters Row */}
-              <div className="grid sm:grid-cols-2 gap-2.5 text-xs">
+              <div className="grid sm:grid-cols-3 gap-2.5 text-xs">
                 {[
-                  { b: striker, onStrike: true },
-                  { b: nonStriker, onStrike: false }
-                ].map(({ b, onStrike }, idx) => (
-                  <div key={idx} className={`p-3 rounded-xl border ${onStrike ? 'bg-[#0B0F19] border-amber-400/50' : 'bg-[#0B0F19]/60 border-slate-800'}`}>
-                    <div className="flex justify-between font-bold text-white">
-                      <span>{b?.fullName} {onStrike ? '★' : ''}</span>
-                      <span className="font-mono-num text-amber-400">{b?.runs} ({b?.balls})</span>
-                    </div>
-                    <div className="text-[11px] text-slate-400 mt-1 flex justify-between font-mono-num">
-                      <span>4s: {b?.fours} • 6s: {b?.sixes}</span>
-                      <span>SR: {b?.sr}</span>
-                    </div>
+                  { b: striker, tag: 'STRIKER ★', active: true },
+                  { b: nonStriker, tag: 'NON-STRIKER', active: false }
+                ].map(({ b, tag, active }, idx) => (
+                  <div key={idx} className={`p-3 rounded-xl border ${active ? 'bg-[#0B0F19] border-amber-400/50' : 'bg-[#0B0F19]/60 border-slate-800'}`}>
+                    <div className="text-[10px] font-bold text-emerald-400">{tag}</div>
+                    <div className="font-black text-white truncate mt-0.5">{b?.fullName || 'Selecting...'}</div>
+                    <div className="text-amber-400 font-mono-num font-bold">{b ? `${b.runs} (${b.balls}) • SR ${b.sr}` : '—'}</div>
+                    {b && (
+                      <div className="text-[10px] text-slate-400 mt-1">
+                        {b.role} ({b.battingHand}H) • PWR {b.battingPower} / CON {b.battingConsistency}
+                      </div>
+                    )}
                   </div>
                 ))}
+
+                <div className="p-3 rounded-xl border bg-[#0B0F19] border-sky-400/40">
+                  <div className="text-[10px] font-bold text-sky-400">BOWLER</div>
+                  <div className="font-black text-white truncate mt-0.5">{currentBowler?.fullName}</div>
+                  <div className="text-slate-200 font-mono-num font-bold">
+                    {currentBowler?.wickets}/{currentBowler?.runs} ({currentBowler?.overs}) • Ec {currentBowler?.economy}
+                  </div>
+                  {currentBowler && (
+                    <div className="text-[10px] text-slate-400 mt-1 truncate">
+                      {currentBowler.bowlingStyle} • BWL {currentBowler.bowlingSkill} / ECO {currentBowler.bowlingEconomy}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
             {/* Tactical Controls */}
             {match.phaseStatus === 'LIVE' && (
               <div className="bg-[#131A2A] border border-slate-800 rounded-2xl p-4 space-y-4">
-                {inn.needsBowlerSelection ? (
+                {inn.needsBatterSelection ? (
+                  <div className="space-y-2.5">
+                    <div className="text-xs font-bold text-emerald-400 uppercase tracking-wider">
+                      Wicket Fallen — Select Next Batter ({batTeam.shortName}) • {match.pendingActions.autoPlaySeconds}s
+                    </div>
+                    {batterErr && <div className="text-xs text-rose-400">{batterErr}</div>}
+                    {amBatting ? (
+                      <div className="grid sm:grid-cols-2 gap-2">
+                        {batTeam.xi
+                          .filter((p) => {
+                            const st = inn.battersStats[p.id];
+                            return st && !st.out && p.id !== inn.strikerId && p.id !== inn.nonStrikerId;
+                          })
+                          .map((p) => (
+                            <button
+                              key={p.id}
+                              onClick={() => {
+                                setBatterErr('');
+                                socket.emit('match_select_batter', { batterId: p.id }, (res) => {
+                                  if (!res?.ok) setBatterErr(res?.reason || 'Cannot select batter');
+                                });
+                              }}
+                              className="p-2.5 rounded-xl bg-[#0B0F19] hover:bg-slate-800 border border-slate-700 text-left text-xs flex justify-between items-center cursor-pointer"
+                            >
+                              <div>
+                                <div className="font-bold text-white">{p.fullName}</div>
+                                <div className="text-[10px] text-slate-400">{p.primaryRole} • PWR {p.ratings?.battingPower} / CON {p.ratings?.battingConsistency}</div>
+                              </div>
+                              <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold">Send In</span>
+                            </button>
+                          ))}
+                      </div>
+                    ) : (
+                      <div className="text-xs text-slate-400">Waiting for {batTeam.shortName} captain to send in the next batter...</div>
+                    )}
+                  </div>
+                ) : inn.needsBowlerSelection ? (
                   <div className="space-y-2.5">
                     <div className="text-xs font-bold text-amber-400 uppercase tracking-wider">
-                      End of Over — Select Next Bowler ({bowlTeam.shortName})
+                      End of Over — Select Next Bowler ({bowlTeam.shortName}) • {match.pendingActions.autoPlaySeconds}s
                     </div>
                     {bowlerErr && <div className="text-xs text-rose-400">{bowlerErr}</div>}
                     {amBowling ? (
@@ -498,7 +551,7 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
                               >
                                 <div>
                                   <div className="font-bold text-white">{p.fullName}</div>
-                                  <div className="text-[10px] text-slate-400">{p.bowlingStyle} • BWL {p.ratings.bowlingSkill}</div>
+                                  <div className="text-[10px] text-slate-400">{p.bowlingStyle} • BWL {p.ratings?.bowlingSkill}</div>
                                 </div>
                                 <span className="font-mono-num text-amber-300">{st.overs} ov ({st.wickets}/{st.runs})</span>
                               </button>
@@ -511,10 +564,11 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    <div className="grid sm:grid-cols-2 gap-3">
-                      <div className="space-y-1.5">
+                    <div className={`grid ${isStacked ? 'grid-cols-1' : 'sm:grid-cols-2'} gap-3`}>
+                      {/* Batting Tactics */}
+                      <div className="space-y-2">
                         <div className="flex items-center justify-between text-[11px] font-bold uppercase text-emerald-400">
-                          <span>Batting Intent {!amBatting ? '(Opponent)' : ''}</span>
+                          <span>Batting Tactics {!amBatting ? '(Opponent)' : ''}</span>
                           {match.pendingActions.battingLocked && (
                             <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px]">
                               Locked ✓
@@ -526,8 +580,8 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
                             <button
                               key={intent}
                               disabled={!amBatting}
-                              onClick={() => socket.emit('match_batting_intent', { intent })}
-                              className={`px-2.5 py-2 rounded-xl text-xs font-bold border transition cursor-pointer disabled:opacity-50 ${
+                              onClick={() => socket.emit('match_batting_intent', { intent, zone: match.pendingActions.battingZone })}
+                              className={`px-2 py-2 rounded-xl text-xs font-bold border transition cursor-pointer disabled:opacity-45 ${
                                 match.pendingActions.battingIntent === intent
                                   ? 'bg-emerald-500 text-slate-950 border-emerald-300'
                                   : 'bg-[#0B0F19] text-slate-300 border-slate-800 hover:border-slate-700'
@@ -537,11 +591,28 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
                             </button>
                           ))}
                         </div>
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {BATTING_ZONES.map((z) => (
+                            <button
+                              key={z}
+                              disabled={!amBatting}
+                              onClick={() => socket.emit('match_batting_zone', { zone: z })}
+                              className={`px-2 py-1 rounded-lg text-[10px] font-bold border cursor-pointer disabled:opacity-45 ${
+                                match.pendingActions.battingZone === z
+                                  ? 'bg-emerald-400/25 border-emerald-400 text-emerald-200'
+                                  : 'bg-[#0B0F19] border-slate-800 text-slate-400'
+                              }`}
+                            >
+                              Zone: {z}
+                            </button>
+                          ))}
+                        </div>
                       </div>
 
-                      <div className="space-y-1.5">
+                      {/* Bowling Tactics */}
+                      <div className="space-y-2">
                         <div className="flex items-center justify-between text-[11px] font-bold uppercase text-sky-400">
-                          <span>Bowling Delivery {!amBowling ? '(Opponent)' : ''}</span>
+                          <span>Bowling &amp; Field {!amBowling ? '(Opponent)' : ''}</span>
                           {match.pendingActions.bowlingLocked && (
                             <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 text-[10px]">
                               Locked ✓
@@ -549,18 +620,34 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
                           )}
                         </div>
                         <div className="grid grid-cols-2 gap-1.5">
-                          {BOWLING_DELIVERIES.map((delivery) => (
+                          {deliveryOptions.map((delivery) => (
                             <button
                               key={delivery}
                               disabled={!amBowling}
-                              onClick={() => socket.emit('match_bowling_delivery', { delivery })}
-                              className={`px-2.5 py-2 rounded-xl text-xs font-bold border transition cursor-pointer disabled:opacity-50 ${
+                              onClick={() => socket.emit('match_bowling_delivery', { delivery, fieldPreset: match.pendingActions.fieldPreset })}
+                              className={`px-2 py-2 rounded-xl text-xs font-bold border transition cursor-pointer disabled:opacity-45 ${
                                 match.pendingActions.bowlingDelivery === delivery
                                   ? 'bg-sky-400 text-slate-950 border-sky-200'
                                   : 'bg-[#0B0F19] text-slate-300 border-slate-800 hover:border-slate-700'
                               }`}
                             >
                               {delivery}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {FIELD_PRESETS.map((fp) => (
+                            <button
+                              key={fp}
+                              disabled={!amBowling}
+                              onClick={() => socket.emit('match_field_preset', { fieldPreset: fp })}
+                              className={`px-2 py-1 rounded-lg text-[10px] font-bold border cursor-pointer disabled:opacity-45 ${
+                                match.pendingActions.fieldPreset === fp
+                                  ? 'bg-sky-400/25 border-sky-400 text-sky-200'
+                                  : 'bg-[#0B0F19] border-slate-800 text-slate-400'
+                              }`}
+                            >
+                              Field: {fp}
                             </button>
                           ))}
                         </div>
@@ -596,11 +683,11 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
           </div>
 
           {/* Right: Over-by-Over Commentary Log */}
-          <div className="lg:col-span-5 bg-[#131A2A] border border-slate-800 rounded-2xl p-4 flex flex-col h-[460px]">
+          <div className={`${isStacked ? '' : 'lg:col-span-5'} bg-[#131A2A] border border-slate-800 rounded-2xl p-4 flex flex-col h-[560px]`}>
             <div className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3">Live Ball-by-Ball Commentary</div>
             <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
               {match.captionsLog.length === 0 && (
-                <div className="text-xs text-slate-500">Match ready. Bowl the first delivery!</div>
+                <div className="text-xs text-slate-500">Match ready. Lock your tactics or bowl the first delivery!</div>
               )}
               {match.captionsLog.map((c) => (
                 <div key={c.id} className="bg-[#0B0F19] border border-slate-800/80 rounded-xl p-3 flex items-start gap-3">
@@ -688,7 +775,6 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
                 </table>
               </div>
 
-              {/* Partnerships & FOW */}
               <div className="grid md:grid-cols-2 gap-3 pt-2 border-t border-slate-800 text-xs">
                 <div className="space-y-1">
                   <div className="font-bold text-slate-300">Partnerships</div>
@@ -717,11 +803,10 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
         </div>
       )}
 
-      {/* TAB 3: 2D WAGON WHEEL, PHASE BREAKDOWN, MANHATTAN & WORM CHARTS */}
+      {/* TAB 3: WAGON WHEEL, PHASE BREAKDOWN, MANHATTAN & WORM CHARTS */}
       {activeTab === 'ANALYTICS' && (
         <div className="space-y-4">
           <div className="grid md:grid-cols-2 gap-4">
-            {/* 2D Wagon Wheel */}
             <div className="bg-[#131A2A] border border-slate-800 rounded-2xl p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-white">2D Wagon Wheel ({inn.battingShortName})</h3>
@@ -748,7 +833,6 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
               </div>
             </div>
 
-            {/* Phase Scoring Breakdown */}
             <div className="bg-[#131A2A] border border-slate-800 rounded-2xl p-4 space-y-3">
               <h3 className="text-sm font-bold text-white">Phase-by-Phase Scoring</h3>
               <div className="space-y-3">
@@ -773,7 +857,6 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
           </div>
 
           <div className="grid md:grid-cols-2 gap-4">
-            {/* Manhattan Chart */}
             <div className="bg-[#131A2A] border border-slate-800 rounded-2xl p-4 space-y-3">
               <h3 className="text-sm font-bold text-white">Manhattan Chart (Runs per Over)</h3>
               <div className="h-52 flex items-end gap-1.5 bg-[#0B0F19] p-3 rounded-xl border border-slate-800 overflow-x-auto">
@@ -795,7 +878,6 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
               </div>
             </div>
 
-            {/* Worm Chart */}
             <div className="bg-[#131A2A] border border-slate-800 rounded-2xl p-4 space-y-3">
               <h3 className="text-sm font-bold text-white">Worm Chart (Cumulative Score Comparison)</h3>
               <div className="h-52 bg-[#0B0F19] p-3 rounded-xl border border-slate-800">
@@ -825,7 +907,7 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
         </div>
       )}
 
-      {/* Impact Player Substitution Modal */}
+      {/* Impact Player Modal */}
       {showImpactModal && myMatchTeam && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
           <div className="bg-[#131A2A] border border-slate-700 rounded-2xl max-w-md w-full p-5 space-y-4">
@@ -869,8 +951,8 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
         </div>
       )}
 
-      {/* TV-STYLE LIVE CLOSED-CAPTION TICKER (Bottom Broadcast Bar) */}
-      <div className="fixed bottom-0 inset-x-0 z-40 bg-[#090D16]/95 backdrop-blur-md border-t-2 border-amber-400/70 px-4 py-2.5 shadow-2xl">
+      {/* TV-STYLE LIVE CLOSED-CAPTION TICKER */}
+      <div className="fixed bottom-0 inset-x-0 z-30 bg-[#090D16]/95 backdrop-blur-md border-t-2 border-amber-400/70 px-4 py-2.5 shadow-2xl">
         <div className="max-w-7xl mx-auto flex items-center gap-3">
           <span className="px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-black tracking-wider shrink-0">
             LIVE CC

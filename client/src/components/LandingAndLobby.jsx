@@ -453,18 +453,10 @@ export default function LandingAndLobby({ roomState, playerId, onCreatedOrJoined
                   </select>
                 </div>
                 <div>
-                  <label className="block text-slate-400 mb-1">Max Squad Size</label>
-                  <select
-                    disabled={!isHost}
-                    value={cfg.maxSquadSize}
-                    onChange={(e) => socket.emit('update_config', { maxSquadSize: Number(e.target.value) })}
-                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#0B0F19] border border-slate-800 text-white"
-                  >
-                    <option value={15}>15 Players</option>
-                    <option value={18}>18 Players</option>
-                    <option value={20}>20 Players</option>
-                    <option value={25}>25 Players (IPL)</option>
-                  </select>
+                  <label className="block text-slate-400 mb-1">Squad Cap</label>
+                  <div className="w-full px-2.5 py-1.5 rounded-lg bg-[#0B0F19] border border-slate-800 text-emerald-300 font-bold text-xs">
+                    Strict 11 / 11 Players
+                  </div>
                 </div>
               </div>
 
@@ -515,7 +507,7 @@ export default function LandingAndLobby({ roomState, playerId, onCreatedOrJoined
               </label>
 
               <div className="text-[11px] text-slate-400">
-                Purse baseline: {formatLakhs(cfg.startingPurseLakhs)} • Min 11 / Max {cfg.maxSquadSize} • Max 8 Overseas
+                Purse baseline: {formatLakhs(cfg.startingPurseLakhs)} • Strict 11/11 Cap • Transfer Desk Enabled • Max 8 Overseas
               </div>
             </div>
           </div>

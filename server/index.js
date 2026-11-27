@@ -138,7 +138,7 @@ io.on('connection', (socket) => {
       return r;
     }
     for (const r of roomManager.rooms.values()) {
-      if (r.players.some((p) => p.socketId === socket.id)) {
+      if (r.players.some((p) => p.socketId === socket.id && !p.leftServer)) {
         activeRoomCode = r.code;
         socket.join(r.code);
         r.lastActivityAt = Date.now();
@@ -158,6 +158,8 @@ io.on('connection', (socket) => {
         code: room.code,
         playerId: player.playerId,
         sessionToken: player.sessionToken,
+        teamId: player.franchiseId,
+        username: player.displayName,
         roomState: roomManager.getPublicRoomState(room)
       });
     }
@@ -171,12 +173,15 @@ io.on('connection', (socket) => {
     }
     activeRoomCode = res.room.code;
     socket.join(res.room.code);
+    roomManager.broadcastRoom(res.room);
     if (cb) {
       cb({
         ok: true,
         code: res.room.code,
         playerId: res.player.playerId,
         sessionToken: res.player.sessionToken,
+        teamId: res.player.franchiseId,
+        username: res.player.displayName,
         roomState: roomManager.getPublicRoomState(res.room)
       });
     }
@@ -196,9 +201,19 @@ io.on('connection', (socket) => {
         code: res.room.code,
         playerId: res.player.playerId,
         sessionToken: res.player.sessionToken,
+        teamId: res.player.franchiseId,
+        username: res.player.displayName,
         roomState: roomManager.getPublicRoomState(res.room)
       });
     }
+  });
+
+  socket.on('leave_room', (_, cb) => {
+    const room = getRoom();
+    if (room) socket.leave(room.code);
+    activeRoomCode = null;
+    const res = roomManager.leaveRoom(socket.id);
+    if (cb) cb(res);
   });
 
   socket.on('update_config', (patch) => {
@@ -262,6 +277,50 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Two-Way Player Transfer Desk
+  socket.on('transfer_sell', (payload, cb) => {
+    const room = getRoom();
+    if (!room) return cb?.({ ok: false, reason: 'Room not found' });
+    const res = roomManager.listPlayerForSale(room, socket.id, payload || {});
+    cb?.(res);
+  });
+
+  socket.on('transfer_accept_listing', (payload, cb) => {
+    const room = getRoom();
+    if (!room) return cb?.({ ok: false, reason: 'Room not found' });
+    const res = roomManager.acceptTransferListing(room, socket.id, payload || {});
+    cb?.(res);
+  });
+
+  socket.on('transfer_decline_listing', (payload, cb) => {
+    const room = getRoom();
+    if (!room) return cb?.({ ok: false });
+    const res = roomManager.declineOrCancelListing(room, socket.id, payload || {});
+    cb?.(res);
+  });
+
+  socket.on('transfer_request', (payload, cb) => {
+    const room = getRoom();
+    if (!room) return cb?.({ ok: false, reason: 'Room not found' });
+    const res = roomManager.requestPlayerTransfer(room, socket.id, payload || {});
+    cb?.(res);
+  });
+
+  socket.on('transfer_respond_request', (payload, cb) => {
+    const room = getRoom();
+    if (!room) return cb?.({ ok: false, reason: 'Room not found' });
+    const res = roomManager.respondTransferRequest(room, socket.id, payload || {});
+    cb?.(res);
+  });
+
+  socket.on('squad_quick_fill', (_, cb) => {
+    const room = getRoom();
+    if (!room) return cb?.({ ok: false, reason: 'Room not found' });
+    const res = roomManager.quickFillMyTeam(room, socket.id);
+    cb?.(res);
+  });
+
+  // Chat & Reactions
   socket.on('room_chat', ({ text }) => {
     const room = getRoom();
     if (room) roomManager.addChatMessage(room, socket.id, text);
@@ -272,7 +331,7 @@ io.on('connection', (socket) => {
     if (room) roomManager.sendReaction(room, socket.id, emoji);
   });
 
-  // Squad Setup & Pre-Match
+  // Squad Setup & Tournament
   socket.on('update_squad_setup', (payload, cb) => {
     const room = getRoom();
     if (!room) return;
@@ -287,10 +346,10 @@ io.on('connection', (socket) => {
     if (cb) cb(res);
   });
 
-  socket.on('start_tournament', (_, cb) => {
+  socket.on('start_tournament', ({ mode } = {}, cb) => {
     const room = getRoom();
     if (!room) return;
-    const res = roomManager.startLeagueTournament(room, socket.id);
+    const res = roomManager.startLeagueTournament(room, socket.id, mode || 'LEAGUE');
     if (cb) cb(res);
   });
 
@@ -311,16 +370,21 @@ io.on('connection', (socket) => {
     if (room) roomManager.returnToSquadSetup(room, socket.id);
   });
 
+  socket.on('return_lobby', () => {
+    const room = getRoom();
+    if (room) roomManager.returnToLobby(room, socket.id);
+  });
+
   // Match Simulation Controls
   socket.on('toss_call', ({ call }, cb) => {
     try {
       const room = getRoom();
       const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
       if (!room?.match || !p) {
-        if (cb) cb({ ok: false, reason: 'Session reconnecting — please refresh or retry in a second.' });
+        if (cb) cb({ ok: false, reason: 'Session reconnecting — please retry in a second.' });
         return;
       }
-      const res = room.match.callToss(p.franchiseId, call);
+      const res = room.match.callToss(p.franchiseId, call, { allowHostFallback: Boolean(p.isHost) });
       if (cb) cb(res);
     } catch (err) {
       if (cb) cb({ ok: false, reason: err.message });
@@ -332,26 +396,59 @@ io.on('connection', (socket) => {
       const room = getRoom();
       const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
       if (!room?.match || !p) {
-        if (cb) cb({ ok: false, reason: 'Session reconnecting — please refresh or retry in a second.' });
+        if (cb) cb({ ok: false, reason: 'Session reconnecting — please retry in a second.' });
         return;
       }
-      const res = room.match.decideToss(p.franchiseId, decision);
+      const res = room.match.decideToss(p.franchiseId, decision, { allowHostFallback: Boolean(p.isHost) });
       if (cb) cb(res);
     } catch (err) {
       if (cb) cb({ ok: false, reason: err.message });
     }
   });
 
-  socket.on('match_batting_intent', ({ intent }) => {
+  socket.on('match_batting_intent', ({ intent, zone }, cb) => {
     const room = getRoom();
     const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
-    if (room?.match && p) room.match.setBattingIntent(p.franchiseId, intent);
+    if (room?.match && p) {
+      const res = room.match.setBattingIntent(p.franchiseId, intent, zone);
+      cb?.(res);
+    }
   });
 
-  socket.on('match_bowling_delivery', ({ delivery }) => {
+  socket.on('match_batting_zone', ({ zone }, cb) => {
     const room = getRoom();
     const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
-    if (room?.match && p) room.match.setBowlingDelivery(p.franchiseId, delivery);
+    if (room?.match && p) {
+      const res = room.match.setBattingZone(p.franchiseId, zone);
+      cb?.(res);
+    }
+  });
+
+  socket.on('match_bowling_delivery', ({ delivery, fieldPreset }, cb) => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p) {
+      const res = room.match.setBowlingDelivery(p.franchiseId, delivery, fieldPreset);
+      cb?.(res);
+    }
+  });
+
+  socket.on('match_field_preset', ({ fieldPreset }, cb) => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p) {
+      const res = room.match.setFieldPreset(p.franchiseId, fieldPreset);
+      cb?.(res);
+    }
+  });
+
+  socket.on('match_select_batter', ({ batterId }, cb) => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p) {
+      const res = room.match.selectNextBatter(p.franchiseId, batterId);
+      cb?.(res);
+    }
   });
 
   socket.on('match_select_bowler', ({ bowlerId }, cb) => {
@@ -359,7 +456,7 @@ io.on('connection', (socket) => {
     const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
     if (room?.match && p) {
       const res = room.match.selectNextBowler(p.franchiseId, bowlerId);
-      if (cb) cb(res);
+      cb?.(res);
     }
   });
 
@@ -386,7 +483,7 @@ io.on('connection', (socket) => {
     const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
     if (room?.match && p) {
       const res = room.match.requestDrsReview(p.franchiseId);
-      if (cb) cb(res);
+      cb?.(res);
     }
   });
 
@@ -401,7 +498,7 @@ io.on('connection', (socket) => {
     const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
     if (room?.match && p) {
       const res = room.match.applyImpactSub(p.franchiseId, subOutId, subInId);
-      if (cb) cb(res);
+      cb?.(res);
     }
   });
 
