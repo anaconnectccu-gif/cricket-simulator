@@ -307,7 +307,7 @@ export class RoomManager {
         xiIds: auto ? auto.xiIds : t.squad.slice(0, 11).map((p) => p.id),
         captainId: auto ? auto.captainId : t.squad[0]?.id,
         wkId: auto ? auto.wkId : t.squad[0]?.id,
-        ready: t.isAI // AI teams are auto-ready
+        ready: false
       };
     }
     this.broadcastRoom(room);
@@ -374,6 +374,9 @@ export class RoomManager {
 
     const homeTeam = this.buildMatchTeamObj(room, hId);
     const awayTeam = this.buildMatchTeamObj(room, aId);
+    if (homeTeam.xi.length < 2 || awayTeam.xi.length < 2) {
+      return { ok: false, reason: 'Each playing team needs at least 2 players in its squad/XI before starting a match.' };
+    }
 
     if (room.match) room.match.stop();
     room.phase = 'MATCH';

@@ -132,7 +132,20 @@ io.on('connection', (socket) => {
 
   const getRoom = (codeArg) => {
     const code = normalizeRoomCode(codeArg || activeRoomCode);
-    return code ? roomManager.rooms.get(code) : null;
+    if (code && roomManager.rooms.has(code)) {
+      const r = roomManager.rooms.get(code);
+      r.lastActivityAt = Date.now();
+      return r;
+    }
+    for (const r of roomManager.rooms.values()) {
+      if (r.players.some((p) => p.socketId === socket.id)) {
+        activeRoomCode = r.code;
+        socket.join(r.code);
+        r.lastActivityAt = Date.now();
+        return r;
+      }
+    }
+    return null;
   };
 
   socket.on('create_room', ({ displayName }, cb) => {
@@ -299,16 +312,34 @@ io.on('connection', (socket) => {
   });
 
   // Match Simulation Controls
-  socket.on('toss_call', ({ call }) => {
-    const room = getRoom();
-    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
-    if (room?.match && p) room.match.callToss(p.franchiseId, call);
+  socket.on('toss_call', ({ call }, cb) => {
+    try {
+      const room = getRoom();
+      const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+      if (!room?.match || !p) {
+        if (cb) cb({ ok: false, reason: 'Session reconnecting — please refresh or retry in a second.' });
+        return;
+      }
+      const res = room.match.callToss(p.franchiseId, call);
+      if (cb) cb(res);
+    } catch (err) {
+      if (cb) cb({ ok: false, reason: err.message });
+    }
   });
 
-  socket.on('toss_decide', ({ decision }) => {
-    const room = getRoom();
-    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
-    if (room?.match && p) room.match.decideToss(p.franchiseId, decision);
+  socket.on('toss_decide', ({ decision }, cb) => {
+    try {
+      const room = getRoom();
+      const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+      if (!room?.match || !p) {
+        if (cb) cb({ ok: false, reason: 'Session reconnecting — please refresh or retry in a second.' });
+        return;
+      }
+      const res = room.match.decideToss(p.franchiseId, decision);
+      if (cb) cb(res);
+    } catch (err) {
+      if (cb) cb({ ok: false, reason: err.message });
+    }
   });
 
   socket.on('match_batting_intent', ({ intent }) => {

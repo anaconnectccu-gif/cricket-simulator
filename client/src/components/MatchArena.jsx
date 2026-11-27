@@ -15,6 +15,8 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
   const [ttsEnabled, setTtsEnabled] = useState(false);
   const [activeTab, setActiveTab] = useState('LIVE'); // LIVE | SCORECARD | ANALYTICS
   const [bowlerErr, setBowlerErr] = useState('');
+  const [tossErr, setTossErr] = useState('');
+  const [tossBusy, setTossBusy] = useState(false);
   const [showImpactModal, setShowImpactModal] = useState(false);
   const [subOutId, setSubOutId] = useState('');
   const [subInId, setSubInId] = useState('');
@@ -23,6 +25,8 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
   const prevPhaseStatus = useRef(match?.phaseStatus);
 
   useEffect(() => {
+    setTossBusy(false);
+    setTossErr('');
     if (match?.phaseStatus === 'TOSS_FLIPPING' && prevPhaseStatus.current !== 'TOSS_FLIPPING') {
       sfx.coin(sfxEnabled);
     }
@@ -90,12 +94,35 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
               <p className="text-sm text-slate-300">
                 <strong className="text-white">{callerTeam.shortName}</strong> Captain to call Heads or Tails!
               </p>
+              {tossErr && <div className="text-xs text-rose-400 font-semibold">{tossErr}</div>}
               {amCaller ? (
                 <div className="flex justify-center gap-3">
-                  <button onClick={() => socket.emit('toss_call', { call: 'HEADS' })} className="px-6 py-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-sm cursor-pointer">
+                  <button
+                    disabled={tossBusy}
+                    onClick={() => {
+                      setTossErr('');
+                      setTossBusy(true);
+                      socket.emit('toss_call', { call: 'HEADS' }, (res) => {
+                        setTossBusy(false);
+                        if (res && !res.ok) setTossErr(res.reason || 'Could not call toss');
+                      });
+                    }}
+                    className="px-6 py-3 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 font-black text-sm cursor-pointer"
+                  >
                     CALL HEADS
                   </button>
-                  <button onClick={() => socket.emit('toss_call', { call: 'TAILS' })} className="px-6 py-3 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-black text-sm cursor-pointer">
+                  <button
+                    disabled={tossBusy}
+                    onClick={() => {
+                      setTossErr('');
+                      setTossBusy(true);
+                      socket.emit('toss_call', { call: 'TAILS' }, (res) => {
+                        setTossBusy(false);
+                        if (res && !res.ok) setTossErr(res.reason || 'Could not call toss');
+                      });
+                    }}
+                    className="px-6 py-3 rounded-xl bg-sky-400 hover:bg-sky-300 disabled:opacity-50 text-slate-950 font-black text-sm cursor-pointer"
+                  >
                     CALL TAILS
                   </button>
                 </div>
@@ -114,12 +141,35 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
               <div className="text-base font-bold text-emerald-400">
                 It&apos;s {toss.result}! {winnerTeam.name} won the toss!
               </div>
+              {tossErr && <div className="text-xs text-rose-400 font-semibold">{tossErr}</div>}
               {amWinner ? (
                 <div className="flex justify-center gap-3">
-                  <button onClick={() => socket.emit('toss_decide', { decision: 'BAT' })} className="px-6 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm cursor-pointer">
+                  <button
+                    disabled={tossBusy}
+                    onClick={() => {
+                      setTossErr('');
+                      setTossBusy(true);
+                      socket.emit('toss_decide', { decision: 'BAT' }, (res) => {
+                        setTossBusy(false);
+                        if (res && !res.ok) setTossErr(res.reason || 'Could not start innings');
+                      });
+                    }}
+                    className="px-6 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-black text-sm cursor-pointer"
+                  >
                     BAT FIRST
                   </button>
-                  <button onClick={() => socket.emit('toss_decide', { decision: 'BOWL' })} className="px-6 py-3 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-black text-sm cursor-pointer">
+                  <button
+                    disabled={tossBusy}
+                    onClick={() => {
+                      setTossErr('');
+                      setTossBusy(true);
+                      socket.emit('toss_decide', { decision: 'BOWL' }, (res) => {
+                        setTossBusy(false);
+                        if (res && !res.ok) setTossErr(res.reason || 'Could not start innings');
+                      });
+                    }}
+                    className="px-6 py-3 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-black text-sm cursor-pointer"
+                  >
                     BOWL FIRST
                   </button>
                 </div>
@@ -208,7 +258,7 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
                 <span>•</span>
                 <span>DRS: <strong className="text-sky-300 font-mono-num">{inn.drsReviewsLeft}</strong></span>
                 <span>•</span>
-                <span className="truncate max-w-[200px]">{match.venue.split(',')[0]}</span>
+                <span className="truncate max-w-[200px]">{(match.venue || '').split(',')[0]}</span>
               </div>
             </div>
           </div>
@@ -273,7 +323,7 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true }) {
               </div>
             </div>
           </div>
-          {(amBatting || isHost) && (
+          {amBatting && (
             <div className="flex gap-2">
               <button
                 onClick={() => socket.emit('match_drs_review')}

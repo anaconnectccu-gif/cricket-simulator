@@ -239,6 +239,9 @@ export class MatchEngine {
     const opener1 = battingTeam.xi[0];
     const opener2 = battingTeam.xi[1];
     const initialBowler = this.pickBestBowler(bowlingTeam.xi, bowlersStats, null, 0);
+    if (!opener1 || !opener2 || !initialBowler) {
+      throw new Error('Both teams must have at least 2 players in Playing XI');
+    }
 
     return {
       inningsNum,
@@ -303,9 +306,11 @@ export class MatchEngine {
     const ranked = [...pool].sort((a, b) => {
       const aBowl = a.primaryRole === 'Bowler' ? 15 : a.primaryRole === 'All-Rounder' ? 8 : -25;
       const bBowl = b.primaryRole === 'Bowler' ? 15 : b.primaryRole === 'All-Rounder' ? 8 : -25;
-      const aPhase = phase === 'Powerplay' ? a.bowlingSkills.powerplay : phase === 'Death' ? a.bowlingSkills.deathOver : a.bowlingSkills.middleOver;
-      const bPhase = phase === 'Powerplay' ? b.bowlingSkills.powerplay : phase === 'Death' ? b.bowlingSkills.deathOver : b.bowlingSkills.middleOver;
-      return (b.ratings.bowlingSkill + bPhase + bBowl) - (a.ratings.bowlingSkill + aPhase + aBowl);
+      const aSkills = a.bowlingSkills || {};
+      const bSkills = b.bowlingSkills || {};
+      const aPhase = phase === 'Powerplay' ? (aSkills.powerplay ?? 50) : phase === 'Death' ? (aSkills.deathOver ?? 50) : (aSkills.middleOver ?? 50);
+      const bPhase = phase === 'Powerplay' ? (bSkills.powerplay ?? 50) : phase === 'Death' ? (bSkills.deathOver ?? 50) : (bSkills.middleOver ?? 50);
+      return ((b.ratings?.bowlingSkill ?? 50) + bPhase + bBowl) - ((a.ratings?.bowlingSkill ?? 50) + aPhase + aBowl);
     });
     return ranked[0] || xi[xi.length - 1];
   }

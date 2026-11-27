@@ -18,8 +18,34 @@ export default function App() {
   const [kickedMsg, setKickedMsg] = useState('');
   const [sfxEnabled, setSfxEnabled] = useState(true);
   const [floatingReactions, setFloatingReactions] = useState([]);
+  const [socketConnected, setSocketConnected] = useState(socket.connected);
 
   useEffect(() => {
+    const attemptReconnect = () => {
+      setSocketConnected(true);
+      const saved = localStorage.getItem(SESSION_KEY);
+      if (!saved) return;
+      try {
+        const parsed = JSON.parse(saved);
+        if (parsed?.code && parsed?.sessionToken) {
+          socket.emit('reconnect_room', { code: parsed.code, sessionToken: parsed.sessionToken }, (res) => {
+            if (res?.ok) {
+              setPlayerId(res.playerId);
+              setRoomState(res.roomState);
+            } else {
+              localStorage.removeItem(SESSION_KEY);
+              setRoomState(null);
+              setPlayerId(null);
+            }
+          });
+        }
+      } catch {
+        localStorage.removeItem(SESSION_KEY);
+      }
+    };
+
+    const onDisconnect = () => setSocketConnected(false);
+
     const onRoomState = (nextState) => {
       setRoomState(nextState);
     };
@@ -38,31 +64,19 @@ export default function App() {
       }, 2800);
     };
 
+    socket.on('connect', attemptReconnect);
+    socket.on('disconnect', onDisconnect);
     socket.on('room_state', onRoomState);
     socket.on('kicked', onKicked);
     socket.on('room_reaction', onReaction);
 
-    // Automatic session reconnection on browser refresh
-    const saved = localStorage.getItem(SESSION_KEY);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (parsed?.code && parsed?.sessionToken) {
-          socket.emit('reconnect_room', { code: parsed.code, sessionToken: parsed.sessionToken }, (res) => {
-            if (res?.ok) {
-              setPlayerId(res.playerId);
-              setRoomState(res.roomState);
-            } else {
-              localStorage.removeItem(SESSION_KEY);
-            }
-          });
-        }
-      } catch {
-        localStorage.removeItem(SESSION_KEY);
-      }
+    if (socket.connected) {
+      attemptReconnect();
     }
 
     return () => {
+      socket.off('connect', attemptReconnect);
+      socket.off('disconnect', onDisconnect);
       socket.off('room_state', onRoomState);
       socket.off('kicked', onKicked);
       socket.off('room_reaction', onReaction);
@@ -97,6 +111,11 @@ export default function App() {
               <span className="hidden sm:inline text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold">
                 {roomState.phase}
               </span>
+              {!socketConnected && (
+                <span className="text-[11px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold animate-pulse">
+                  Reconnecting...
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-2">
               <button
