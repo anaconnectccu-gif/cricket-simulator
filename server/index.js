@@ -68,7 +68,7 @@ app.get('/api/players', (req, res) => {
     role: String(role),
     nationality: String(nationality),
     includeLegends: includeLegends !== 'false',
-    limit: Math.min(200, Math.max(1, Number(limit) || 60)),
+    limit: Math.min(2000, Math.max(1, Number(limit) || 120)),
     offset: Math.max(0, Number(offset) || 0)
   });
 

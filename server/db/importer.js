@@ -11,8 +11,7 @@
  * 6. Supports manual admin additions and custom JSON/CSV batch imports at runtime.
  */
 
-import { SEED_PLAYERS_2026_2027 } from '../data/seedPlayers2026_2027.js';
-import { EXTENDED_PLAYER_RECORDS } from '../data/extendedPlayers.js';
+import fs from 'node:fs';
 import { buildCompletePlayer } from './playerSchema.js';
 
 // Exact known phonetic/spelling variants of the same real person across registers
@@ -20,11 +19,68 @@ const KNOWN_ALIAS_CANONICAL = new Map([
   ['zakary foulkes', 'Zak Foulkes']
 ]);
 
-function canonicalKey(name, nationality) {
-  const lower = name.trim().toLowerCase().replace(/\s+/g, ' ');
-  const mapped = KNOWN_ALIAS_CANONICAL.get(lower) || name.trim();
-  // Note: Kuldeep Yadav vs Kuldip Yadav are distinct players (kept separate!)
-  return `${mapped.toLowerCase()}::${(nationality || 'unknown').toLowerCase()}`;
+// Curated IPL / International legends present in the 826 master CSV for the optional Legends pack
+const KNOWN_LEGEND_NAMES = new Set([
+  'sachin tendulkar', 'shane warne', 'ab de villiers', 'brett lee', 'glenn mcgrath',
+  'chris gayle', 'muttiah muralitharan', 'dale steyn', 'lasith malinga', 'rahul dravid',
+  'virender sehwag', 'suresh raina', 'yuvraj singh', 'adam gilchrist', 'jacques kallis',
+  'kumar sangakkara', 'ricky ponting', 'dwayne bravo', 'kieron pollard', 'harbhajan singh',
+  'zaheer khan', 'shane watson', 'gautam gambhir', 'sourav ganguly', 'vvs laxman',
+  'anil kumble', 'kevin pietersen', 'matthew hayden', 'brendon mccullum', 'shaun tait',
+  'mitchell johnson', 'andrew flintoff', 'herschelle gibbs', 'graeme smith', 'sanath jayasuriya',
+  'mike hussey', 'michael hussey', 'morne morkel', 'albie morkel', 'daniel vettori',
+  'andrew symonds', 'shaun pollock', 'jacob oram', 'scott styris', 'ashish nehra',
+  'munaf patel', 'irfan pathan', 'yusuf pathan', 'robin uthappa', 'shikhar dhawan',
+  'ambati rayudu', 'dinesh karthik', 'amit mishra', 'piyush chawla', 'aaron finch',
+  'ross taylor', 'eoin morgan', 'brad hogg', 'johan botha', 'tillakaratne dilshan',
+  'mahela jayawardene', 'hashim amla', 'shoaib akhtar', 'wasim akram', 'imran tahir',
+  'shaun marsh', 'david warner', 'ravichandran ashwin', 'ajinkya rahane'
+]);
+
+function parseCsvRows(csvText) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < csvText.length; i++) {
+    const ch = csvText[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (csvText[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r') {
+      if (csvText[i + 1] === '\n') i++;
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else if (ch === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows;
 }
 
 export class PlayerDatabase {
@@ -42,116 +98,125 @@ export class PlayerDatabase {
     const rejected = [];
     const unresolved = [];
 
+    const csvPath = new URL('../data/iplPlayersMaster826.csv', import.meta.url);
+    const csvText = fs.readFileSync(csvPath, 'utf8').replace(/^\uFEFF/, '');
+    const parsedRows = parseCsvRows(csvText).filter((r) => r.some((cell) => String(cell).trim() !== ''));
+    const headers = parsedRows[0] || [];
+    const dataRows = parsedRows.slice(1);
+    const idx = Object.fromEntries(headers.map((h, i) => [h.trim(), i]));
+
     const sourceDatasets = [
       {
-        name: '2026 IPL Squad Directory & 2027 Named Auction Registrations (User Seed)',
-        sourceUrl: 'https://www.ipl.com/series/indian-premier-league-2026-129908/squad | https://www.indiatoday.in/sports/cricket/story/ipl-2027-auction-1220-registered-players-3046174-2026-11-24',
-        officialCountReported: 331,
+        name: 'Cricket Auction Master Player Register (28 Nov 2026 CSV — 826 Unassigned Players)',
+        sourceUrl: 'cricket_auction_player_register_28_Nov_2026_(2).csv',
+        officialCountReported: dataRows.length,
         importDate: '2026-11-28',
-        note: 'BCCI 25 Nov 2026 notice reports 1,220 total registrations; 331 unique publicly named/directory players imported here pending 4 Dec 2026 final list.'
-      },
-      {
-        name: 'Historical IPL, International (Full & Associate), Domestic, T20 Leagues & Cricket Legends',
-        sourceUrl: 'https://www.espncricinfo.com/cricketers | https://www.icc-cricket.com/rankings | https://www.bcci.tv/domestic',
-        officialCountReported: EXTENDED_PLAYER_RECORDS.length,
-        importDate: '2026-11-28',
-        note: 'Unassigned pool covering ICC Full & Associate nations, Indian/Overseas domestic circuits, global T20 leagues, and retired Cricket Legends.'
+        note: `Authoritative 826-player master register (${dataRows.length} rows CRK-0001..CRK-0826). Covers 2027 named auction registrations, 2026 squad directories (unassigned), and historical IPL directories.`
       }
     ];
 
-    const addRecord = (rawInput, datasetTag) => {
-      if (!rawInput || !rawInput.fullName || !rawInput.fullName.trim()) {
-        rejected.push({ reason: 'Missing fullName', rawInput });
-        return;
+    for (const r of dataRows) {
+      const get = (col) => String(r[idx[col]] ?? '').trim();
+      const playerId = get('Player ID');
+      const fullName = get('Player Name');
+      if (!fullName) {
+        rejected.push({ reason: 'Missing Player Name', rawInput: r });
+        continue;
       }
 
-      const candidate = buildCompletePlayer(rawInput);
-      const aliasTarget = KNOWN_ALIAS_CANONICAL.get(candidate.fullName.toLowerCase());
-      const lookupName = aliasTarget || candidate.fullName;
-      const key = `${lookupName.toLowerCase()}::${candidate.nationality.toLowerCase()}`;
+      const country = get('Country');
+      const natClass = get('Nationality Class');
+      const primaryRole = get('Primary Role');
+      const secondaryRole = get('Secondary Role');
+      const battingStyle = get('Batting Style');
+      const bowlingStyle = get('Bowling Style');
+      const careerStatus = get('Career Status');
+      const registerStatus = get('IPL 2027 Register Status');
+      const basePriceRaw = get('2027 Base Price (₹ Cr)');
+      const poolGroup = get('Player Pool Group');
+      const dataQuality = get('Data Quality');
+      const sourceType = get('Source Type');
+      const sourceUrl = get('Source URL');
+      const notes = get('Notes');
 
-      if (seen.has(key)) {
-        const existing = seen.get(key);
-        // Merge collections & source URLs without duplicating player
-        const mergedCols = new Set([...existing.collections, ...candidate.collections]);
-        existing.collections = Array.from(mergedCols);
-        if (aliasTarget && !existing.alternateNames.includes(candidate.fullName)) {
-          existing.alternateNames.push(candidate.fullName);
-        }
-        if (candidate.sourceUrl && existing.sourceUrl && !existing.sourceUrl.includes(candidate.sourceUrl)) {
-          existing.sourceUrl = `${existing.sourceUrl} | ${candidate.sourceUrl}`;
-        }
-        if (candidate.isLegend) existing.isLegend = true;
+      const nameLower = fullName.toLowerCase();
+      const poolLower = poolGroup.toLowerCase();
+      const isLegend = KNOWN_LEGEND_NAMES.has(nameLower);
+      const isHistoricalOnly = poolLower.includes('historical');
+      const status = isLegend ? 'Retired' : careerStatus || 'Active';
+
+      const cols = new Set(['All Players']);
+      if (poolLower.includes('2027') || poolLower.includes('2026') || registerStatus.toLowerCase().includes('named')) {
+        cols.add('IPL Auction Register');
+      }
+      if (isHistoricalOnly || poolLower.includes('2026')) {
+        cols.add('Previous IPL Players');
+      }
+
+      const candidate = buildCompletePlayer({
+        id: playerId || undefined,
+        fullName,
+        primaryRole,
+        secondaryRole: secondaryRole || undefined,
+        nationality: country || (natClass === 'Indian' ? 'India' : ''),
+        battingHand: battingStyle || undefined,
+        bowlingStyle: bowlingStyle || undefined,
+        reportedBasePrice: basePriceRaw ? `${basePriceRaw} crore` : '',
+        basePriceLakhs: basePriceRaw && /^\d+(\.\d+)?$/.test(basePriceRaw) ? Math.round(Number(basePriceRaw) * 100) : undefined,
+        status,
+        isLegend,
+        coverage: poolGroup || sourceType,
+        roleCheck: dataQuality,
+        sourceUrl: sourceUrl || notes,
+        collections: ['All Players']
+      });
+
+      if (candidate.isIndian) {
+        cols.add('Indian Domestic Players');
+        if (candidate.basePrice <= 50 && !candidate.isLegend) cols.add('Uncapped Players');
+      } else {
+        cols.add('International Players');
+        if (candidate.isAssociate) cols.add('Associate Nation Players');
+        else if (!poolLower.includes('2027') || candidate.basePrice <= 100) cols.add('Overseas Domestic Players');
+      }
+      if (candidate.basePrice <= 50 && !candidate.isLegend && !isHistoricalOnly) {
+        cols.add('Emerging Talents');
+      }
+      if (isLegend || isHistoricalOnly) {
+        cols.add('Retired Players');
+      }
+      if (isLegend) {
+        cols.add('Cricket Legends');
+      }
+
+      candidate.collections = Array.from(cols);
+
+      // Keep distinct ID rows intact (e.g. Kuldeep Yadav CRK-0357 vs Kuldip Yadav CRK-0358)
+      const dedupeKey = playerId
+        ? `${playerId.toLowerCase()}::${fullName.toLowerCase()}`
+        : `${fullName.toLowerCase()}::${candidate.nationality.toLowerCase()}`;
+
+      if (seen.has(dedupeKey)) {
+        const existing = seen.get(dedupeKey);
         duplicates.push({
           mergedName: candidate.fullName,
           canonicalName: existing.fullName,
           nationality: existing.nationality,
-          dataset: datasetTag
+          dataset: 'Master826CSV'
         });
-        return;
+        continue;
       }
 
-      seen.set(key, candidate);
+      seen.set(dedupeKey, candidate);
       if (candidate.needsVerification) {
         unresolved.push({
           id: candidate.id,
           fullName: candidate.fullName,
           nationality: candidate.nationality,
-          reason: 'Role not confirmed in 2027 auction registration report (marked Needs verification)',
+          reason: dataQuality || 'Primary Role marked Unknown in CSV register (marked Needs verification)',
           sourceUrl: candidate.sourceUrl
         });
       }
-    };
-
-    // 1. Ingest the 331 seed records from user-provided JSON/CSV
-    for (const row of SEED_PLAYERS_2026_2027) {
-      const [name, role, country, coverage, reportedBasePrice, roleCheck, sourceUrl] = row;
-      const cols = ['All Players'];
-      const covLower = (coverage || '').toLowerCase();
-      if (covLower.includes('2027')) cols.push('IPL Auction Register');
-      if (covLower.includes('2026')) cols.push('Previous IPL Players', 'IPL Auction Register');
-
-      const inferredCountry = country || '';
-      const builtTemp = buildCompletePlayer({
-        fullName: name,
-        primaryRole: role,
-        nationality: inferredCountry,
-        reportedBasePrice,
-        coverage,
-        roleCheck,
-        sourceUrl
-      });
-
-      if (builtTemp.isIndian) {
-        cols.push('Indian Domestic Players');
-        if (builtTemp.basePrice <= 50) cols.push('Uncapped Players');
-      } else {
-        cols.push('International Players');
-        if (builtTemp.isAssociate) cols.push('Associate Nation Players');
-      }
-      if (builtTemp.ratings.overall >= 88 && !builtTemp.isIndian) {
-        // Active international stars
-      }
-
-      addRecord({
-        fullName: name,
-        primaryRole: role,
-        nationality: country,
-        reportedBasePrice,
-        coverage,
-        roleCheck,
-        sourceUrl,
-        collections: cols
-      }, 'Seed2026_2027');
-    }
-
-    // 2. Ingest extended real-world collections
-    for (const ext of EXTENDED_PLAYER_RECORDS) {
-      const cols = new Set(['All Players', ...(ext.collections || [])]);
-      addRecord({
-        ...ext,
-        collections: Array.from(cols)
-      }, 'ExtendedUniverse');
     }
 
     this.players = Array.from(seen.values()).sort((a, b) => b.ratings.overall - a.ratings.overall);
@@ -159,7 +224,7 @@ export class PlayerDatabase {
 
     this.importReport = {
       generatedAt: startTime,
-      totalRecordsProcessed: SEED_PLAYERS_2026_2027.length + EXTENDED_PLAYER_RECORDS.length,
+      totalRecordsProcessed: dataRows.length,
       successfulUniquePlayers: this.players.length,
       duplicatesMergedCount: duplicates.length,
       duplicatesMerged: duplicates,
@@ -169,7 +234,7 @@ export class PlayerDatabase {
       unresolvedIdentities: unresolved,
       sourceDatasets,
       coverageDisclaimer:
-        'Coverage includes all 331 unique names from the provided 2026/2027 IPL seed register plus curated International (Full & Associate), Domestic, T20 League, and Legends collections. Per official BCCI notice (25 Nov 2026), the full 1,220-player IPL 2027 auction register is pending final release on 4 Dec 2026. No single public register covers every professional cricketer worldwide.'
+        'Loaded directly from cricket_auction_player_register_28_Nov_2026_(2).csv (CRK-0001 through CRK-0826). All 826 players start strictly unassigned (Auction Owner cleared).'
     };
   }
 

@@ -8,8 +8,11 @@ export default function PlayerDatabaseModal({ onClose }) {
   const [q, setQ] = useState('');
   const [role, setRole] = useState('all');
   const [nationality, setNationality] = useState('all');
+  const PAGE_SIZE = 120;
   const [players, setPlayers] = useState([]);
   const [total, setTotal] = useState(0);
+  const [viewStart, setViewStart] = useState(0);
+  const [showAll, setShowAll] = useState(false);
   const [loading, setLoading] = useState(false);
   const [selectedPlayer, setSelectedPlayer] = useState(null);
   const [comparePlayer, setComparePlayer] = useState(null);
@@ -34,21 +37,27 @@ export default function PlayerDatabaseModal({ onClose }) {
     setSections(data.sections || []);
   };
 
-  const loadPlayers = async () => {
+  const loadPlayers = async ({ nextOffset = 0, append = false, nextShowAll = showAll } = {}) => {
     setLoading(true);
     try {
+      const limit = nextShowAll ? 2000 : PAGE_SIZE;
+      const effectiveOffset = nextShowAll ? 0 : nextOffset;
       const params = new URLSearchParams({
         q,
         section: activeSection,
         role,
         nationality,
-        limit: '120',
-        offset: '0'
+        limit: String(limit),
+        offset: String(effectiveOffset)
       });
       const res = await fetch(`/api/players?${params.toString()}`);
       const data = await res.json();
-      setPlayers(data.items || []);
+      const items = data.items || [];
+      setPlayers((prev) => (append ? [...prev, ...items] : items));
       setTotal(data.total || 0);
+      if (!append) {
+        setViewStart(effectiveOffset);
+      }
     } finally {
       setLoading(false);
     }
@@ -66,7 +75,10 @@ export default function PlayerDatabaseModal({ onClose }) {
   }, []);
 
   useEffect(() => {
-    const t = setTimeout(loadPlayers, 150);
+    setShowAll(false);
+    const t = setTimeout(() => {
+      loadPlayers({ nextOffset: 0, append: false, nextShowAll: false });
+    }, 150);
     return () => clearTimeout(t);
   }, [q, activeSection, role, nationality]);
 
@@ -287,7 +299,9 @@ export default function PlayerDatabaseModal({ onClose }) {
             <option value="overseas">Overseas Only</option>
           </select>
           <div className="text-xs text-slate-400 font-mono-num">
-            Showing {players.length} of {total}
+            {total === 0
+              ? 'Showing 0 of 0'
+              : `Showing ${viewStart + 1}–${Math.min(viewStart + players.length, total)} of ${total}`}
           </div>
         </div>
 
@@ -338,6 +352,65 @@ export default function PlayerDatabaseModal({ onClose }) {
                 </div>
               </button>
             ))}
+
+            {total > 0 && (
+              <div className="p-3 bg-[#0E1422] flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-slate-400 font-mono-num">
+                  Viewing {viewStart + 1}–{Math.min(viewStart + players.length, total)} of {total}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {viewStart > 0 && !showAll && (
+                    <button
+                      onClick={() => loadPlayers({ nextOffset: Math.max(0, viewStart - PAGE_SIZE), append: false, nextShowAll: false })}
+                      disabled={loading}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs text-slate-200 border border-slate-700 cursor-pointer"
+                    >
+                      Prev 120
+                    </button>
+                  )}
+                  {viewStart + players.length < total && (
+                    <>
+                      <button
+                        onClick={() => loadPlayers({ nextOffset: viewStart + players.length, append: true, nextShowAll: false })}
+                        disabled={loading}
+                        className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-40 text-xs font-semibold text-amber-300 border border-amber-500/40 cursor-pointer"
+                      >
+                        Load Next {Math.min(PAGE_SIZE, total - (viewStart + players.length))}
+                      </button>
+                      <button
+                        onClick={() => loadPlayers({ nextOffset: viewStart + players.length, append: false, nextShowAll: false })}
+                        disabled={loading}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs text-slate-200 border border-slate-700 cursor-pointer"
+                      >
+                        Next Page
+                      </button>
+                      <button
+                        onClick={() => {
+                          setShowAll(true);
+                          loadPlayers({ nextOffset: 0, append: false, nextShowAll: true });
+                        }}
+                        disabled={loading}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-40 text-xs font-semibold text-emerald-300 border border-emerald-500/40 cursor-pointer"
+                      >
+                        Show All ({total})
+                      </button>
+                    </>
+                  )}
+                  {showAll && total > PAGE_SIZE && (
+                    <button
+                      onClick={() => {
+                        setShowAll(false);
+                        loadPlayers({ nextOffset: 0, append: false, nextShowAll: false });
+                      }}
+                      disabled={loading}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs text-slate-200 border border-slate-700 cursor-pointer"
+                    >
+                      Paginate (120/page)
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Detail Inspector + Optional Comparison */}

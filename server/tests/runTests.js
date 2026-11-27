@@ -12,15 +12,24 @@ console.log('=== Running Cricket Auction & Match Simulator Test Suite ===');
 assert.equal(IPL_FRANCHISES.length, 10, 'Must have all 10 IPL franchises');
 assert.ok(CUSTOM_STATE_PRESETS.length >= 8, 'Must have Custom State presets');
 
-// 2. Universal Cricket Player Database
+// 2. Universal Cricket Player Database (826-player master CSV register)
 const allPlayers = playerDb.getAllPlayers();
-assert.ok(allPlayers.length > 400, `Expected >400 unique players, got ${allPlayers.length}`);
+assert.equal(allPlayers.length, 826, `Expected exact 826 unique players from master CSV, got ${allPlayers.length}`);
+assert.ok(playerDb.getPlayerById('CRK-0001'), 'Must contain first CSV record CRK-0001');
+assert.ok(playerDb.getPlayerById('CRK-0826'), 'Must contain last CSV record CRK-0826');
 assert.ok(allPlayers.every((p) => p.franchiseId === null && p.currentOwner === null), 'No player may be pre-assigned to a franchise');
 
 // Verify distinct players with similar names were NOT merged
 const kuldeep = allPlayers.find((p) => p.fullName === 'Kuldeep Yadav');
 const kuldip = allPlayers.find((p) => p.fullName === 'Kuldip Yadav');
 assert.ok(kuldeep && kuldip && kuldeep.id !== kuldip.id, 'Kuldeep Yadav and Kuldip Yadav must remain distinct players');
+
+// Verify pagination works past first 120 players and up to full 826 list
+const page2 = playerDb.search({ limit: 120, offset: 120 });
+assert.equal(page2.total, 826, 'Search total must be 826');
+assert.equal(page2.items.length, 120, 'Page 2 (offset=120, limit=120) must return next 120 players');
+const allPaged = playerDb.search({ limit: 2000, offset: 0 });
+assert.equal(allPaged.items.length, 826, 'Full search (limit=2000) must return all 826 players');
 
 // Verify sections & search
 const sections = playerDb.getSectionsSummary();

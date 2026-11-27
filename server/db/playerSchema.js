@@ -159,12 +159,16 @@ export function normalizeRole(rawRole) {
   if (r.includes('all')) return 'All-Rounder';
   if (r.includes('bowl')) return 'Bowler';
   if (r.includes('bat')) return 'Batter';
-  if (r.includes('verification')) return 'Needs verification';
+  if (r.includes('verification') || r.includes('unknown')) return 'Needs verification';
   return 'Batter';
 }
 
 export function parseReportedBasePriceLakhs(text, tier) {
-  const s = String(text || '').toLowerCase();
+  const s = String(text || '').trim().toLowerCase();
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    const cr = Number(s);
+    if (cr > 0) return Math.round(cr * 100);
+  }
   if (s.includes('2 crore')) return 200;
   if (s.includes('1.5 crore')) return 150;
   if (s.includes('1.25 crore')) return 125;
@@ -222,7 +226,14 @@ export function buildCompletePlayer(input) {
   const status = input.status || (isLegend ? 'Retired' : 'Active');
   const isWK = normalizedRole === 'Wicketkeeper-Batter' || Boolean(input.isWicketkeeper);
   const bowlingStyle = input.bowlingStyle || inferBowlingStyle(fullName, effectiveRole, seed);
-  const isSpinner = bowlingStyle.toLowerCase().includes('spin') || bowlingStyle.toLowerCase().includes('orthodox');
+  const bowlLower = bowlingStyle.toLowerCase();
+  const isSpinner =
+    bowlLower.includes('spin') ||
+    bowlLower.includes('orthodox') ||
+    bowlLower.includes('legbreak') ||
+    bowlLower.includes('offbreak') ||
+    bowlLower.includes('googly') ||
+    bowlLower.includes('chinaman');
   const isPacer = !isSpinner && bowlingStyle !== 'None';
 
   const batBias = effectiveRole === 'Batter' || isWK ? 10 : effectiveRole === 'All-Rounder' ? 4 : -28;
@@ -338,7 +349,9 @@ export function buildCompletePlayer(input) {
     primaryRole: normalizedRole,
     secondaryRole: input.secondaryRole ?? (effectiveRole === 'All-Rounder' ? (isSpinner ? 'Spin Bowler' : 'Pace Bowler') : null),
     preferredBattingPos: preferredPos,
-    battingHand: input.battingHand || (seed % 4 === 0 ? 'Left' : 'Right'),
+    battingHand: input.battingHand
+      ? (String(input.battingHand).toLowerCase().includes('left') ? 'Left' : 'Right')
+      : (seed % 4 === 0 ? 'Left' : 'Right'),
     bowlingHand: bowlingStyle === 'None' ? null : (bowlingStyle.includes('Left') ? 'Left' : 'Right'),
     bowlingStyle,
     isWicketkeeper: isWK,
