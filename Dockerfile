@@ -5,7 +5,7 @@ COPY package*.json ./
 RUN npm ci --omit=dev
 
 COPY client/package*.json ./client/
-RUN npm --prefix client ci
+RUN npm --prefix client ci --include=dev
 
 COPY . .
 RUN npm --prefix client run build
