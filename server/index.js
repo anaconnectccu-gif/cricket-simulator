@@ -1,0 +1,398 @@
+/**
+ * Express + Socket.IO Server Entrypoint
+ * - Serves REST APIs for the Universal Searchable Cricket Player Database & Franchises
+ * - Manages Real-Time Private-Room-Only Multiplayer over Socket.IO
+ * - Serves built Vite frontend in production from client/dist
+ */
+
+import express from 'express';
+import http from 'http';
+import path from 'path';
+import fs from 'fs';
+import { fileURLToPath } from 'url';
+import cors from 'cors';
+import { Server } from 'socket.io';
+import { IPL_FRANCHISES, CUSTOM_STATE_PRESETS } from './data/franchises.js';
+import { playerDb } from './db/importer.js';
+import { RoomManager, normalizeRoomCode } from './roomManager.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(cors());
+app.use(express.json({ limit: '5mb' }));
+
+// ===========================================================================
+// REST API — Universal Cricket Player Database & Franchises
+// (NOTE: Intentionally NO public rooms/lobby listing endpoint — Private Rooms Only!)
+// ===========================================================================
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, totalPlayers: playerDb.getAllPlayers().length });
+});
+
+app.get('/api/franchises', (_req, res) => {
+  res.json({
+    iplFranchises: IPL_FRANCHISES,
+    customStatePresets: CUSTOM_STATE_PRESETS
+  });
+});
+
+app.get('/api/players/sections', (_req, res) => {
+  res.json({
+    sections: playerDb.getSectionsSummary(),
+    totalPlayers: playerDb.getAllPlayers().length
+  });
+});
+
+app.get('/api/players/report', (_req, res) => {
+  res.json(playerDb.importReport);
+});
+
+app.get('/api/players', (req, res) => {
+  const {
+    q = '',
+    section = 'All Players',
+    role = 'all',
+    nationality = 'all',
+    includeLegends = 'true',
+    limit = '60',
+    offset = '0'
+  } = req.query;
+
+  const result = playerDb.search({
+    q: String(q),
+    section: String(section),
+    role: String(role),
+    nationality: String(nationality),
+    includeLegends: includeLegends !== 'false',
+    limit: Math.min(200, Math.max(1, Number(limit) || 60)),
+    offset: Math.max(0, Number(offset) || 0)
+  });
+
+  res.json(result);
+});
+
+app.get('/api/players/:id', (req, res) => {
+  const player = playerDb.getPlayerById(req.params.id);
+  if (!player) return res.status(404).json({ error: 'Player not found' });
+  res.json(player);
+});
+
+app.post('/api/players/custom', (req, res) => {
+  try {
+    const created = playerDb.addCustomPlayer(req.body);
+    res.status(201).json(created);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/players/import', (req, res) => {
+  try {
+    const { records, sourceUrl } = req.body;
+    if (!Array.isArray(records)) return res.status(400).json({ error: 'records array required' });
+    const report = playerDb.importBatch(records, sourceUrl || 'Manual JSON Import');
+    res.json(report);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Serve static production client build if present
+const distDir = path.join(__dirname, '..', 'client', 'dist');
+if (fs.existsSync(distDir)) {
+  app.use(express.static(distDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api') || req.path.startsWith('/socket.io')) return next();
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
+// ===========================================================================
+// Socket.IO Real-Time Private-Room Multiplayer
+// ===========================================================================
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: { origin: '*', methods: ['GET', 'POST'] },
+  pingInterval: 20000,
+  pingTimeout: 25000,
+  connectionStateRecovery: {
+    maxDisconnectionDuration: 2 * 60 * 1000
+  }
+});
+
+const roomManager = new RoomManager(io);
+const cleanupInterval = setInterval(() => roomManager.cleanupStaleRooms(), 15 * 60 * 1000);
+
+io.on('connection', (socket) => {
+  let activeRoomCode = null;
+
+  const getRoom = (codeArg) => {
+    const code = normalizeRoomCode(codeArg || activeRoomCode);
+    return code ? roomManager.rooms.get(code) : null;
+  };
+
+  socket.on('create_room', ({ displayName }, cb) => {
+    const { room, player } = roomManager.createRoom({ displayName, socketId: socket.id });
+    activeRoomCode = room.code;
+    socket.join(room.code);
+    if (cb) {
+      cb({
+        ok: true,
+        code: room.code,
+        playerId: player.playerId,
+        sessionToken: player.sessionToken,
+        roomState: roomManager.getPublicRoomState(room)
+      });
+    }
+  });
+
+  socket.on('join_room', ({ code, displayName }, cb) => {
+    const res = roomManager.joinRoom({ rawCode: code, displayName, socketId: socket.id });
+    if (res.error) {
+      if (cb) cb({ ok: false, error: res.error });
+      return;
+    }
+    activeRoomCode = res.room.code;
+    socket.join(res.room.code);
+    if (cb) {
+      cb({
+        ok: true,
+        code: res.room.code,
+        playerId: res.player.playerId,
+        sessionToken: res.player.sessionToken,
+        roomState: roomManager.getPublicRoomState(res.room)
+      });
+    }
+  });
+
+  socket.on('reconnect_room', ({ code, sessionToken }, cb) => {
+    const res = roomManager.reconnect({ rawCode: code, sessionToken, socketId: socket.id });
+    if (res.error) {
+      if (cb) cb({ ok: false, error: res.error });
+      return;
+    }
+    activeRoomCode = res.room.code;
+    socket.join(res.room.code);
+    if (cb) {
+      cb({
+        ok: true,
+        code: res.room.code,
+        playerId: res.player.playerId,
+        sessionToken: res.player.sessionToken,
+        roomState: roomManager.getPublicRoomState(res.room)
+      });
+    }
+  });
+
+  socket.on('update_config', (patch) => {
+    const room = getRoom();
+    if (room) roomManager.updateConfig(room, socket.id, patch);
+  });
+
+  socket.on('select_franchise', (payload, cb) => {
+    const room = getRoom();
+    if (!room) return;
+    const res = roomManager.selectFranchise(room, socket.id, payload);
+    if (cb) cb(res);
+  });
+
+  socket.on('toggle_ready', () => {
+    const room = getRoom();
+    if (room) roomManager.toggleReady(room, socket.id);
+  });
+
+  socket.on('kick_player', ({ targetPlayerId }) => {
+    const room = getRoom();
+    if (room) roomManager.kickPlayer(room, socket.id, targetPlayerId);
+  });
+
+  socket.on('start_auction', (_, cb) => {
+    const room = getRoom();
+    if (!room) return;
+    const res = roomManager.startAuction(room, socket.id);
+    if (cb) cb(res);
+  });
+
+  // Auction Controls
+  socket.on('auction_bid', ({ customAmount } = {}, cb) => {
+    const room = getRoom();
+    if (!room || !room.auction) return;
+    const p = roomManager.getPlayerBySocket(room, socket.id);
+    if (!p) return;
+    const res = room.auction.placeBid(p.franchiseId, customAmount);
+    if (cb) cb(res);
+  });
+
+  socket.on('auction_pass', () => {
+    const room = getRoom();
+    if (!room || !room.auction) return;
+    const p = roomManager.getPlayerBySocket(room, socket.id);
+    if (p) room.auction.passPlayer(p.franchiseId);
+  });
+
+  socket.on('auction_host_action', ({ action }) => {
+    const room = getRoom();
+    if (!room || !room.auction) return;
+    const p = roomManager.getPlayerBySocket(room, socket.id);
+    if (!p || !p.isHost) return;
+    if (action === 'toggle_pause') room.auction.togglePause();
+    else if (action === 'next_set') room.auction.skipToNextSet();
+    else if (action === 'accelerated') room.auction.startAcceleratedRound();
+    else if (action === 'force_hammer') room.auction.forceHammer();
+    else if (action === 'autofill_finish') {
+      room.auction.autoFillRemainingSquads();
+      roomManager.transitionToSquadSetup(room);
+    }
+  });
+
+  socket.on('room_chat', ({ text }) => {
+    const room = getRoom();
+    if (room) roomManager.addChatMessage(room, socket.id, text);
+  });
+
+  socket.on('room_reaction', ({ emoji }) => {
+    const room = getRoom();
+    if (room) roomManager.sendReaction(room, socket.id, emoji);
+  });
+
+  // Squad Setup & Pre-Match
+  socket.on('update_squad_setup', (payload, cb) => {
+    const room = getRoom();
+    if (!room) return;
+    const res = roomManager.updateSquadSetup(room, socket.id, payload);
+    if (cb) cb(res);
+  });
+
+  socket.on('start_match', (payload, cb) => {
+    const room = getRoom();
+    if (!room) return;
+    const res = roomManager.startSingleMatch(room, socket.id, payload || {});
+    if (cb) cb(res);
+  });
+
+  socket.on('start_tournament', (_, cb) => {
+    const room = getRoom();
+    if (!room) return;
+    const res = roomManager.startLeagueTournament(room, socket.id);
+    if (cb) cb(res);
+  });
+
+  socket.on('launch_fixture', ({ fixtureId }, cb) => {
+    const room = getRoom();
+    if (!room) return;
+    const res = roomManager.launchTournamentFixture(room, socket.id, fixtureId);
+    if (cb) cb(res);
+  });
+
+  socket.on('return_tournament', () => {
+    const room = getRoom();
+    if (room) roomManager.returnToTournament(room, socket.id);
+  });
+
+  socket.on('return_squad_setup', () => {
+    const room = getRoom();
+    if (room) roomManager.returnToSquadSetup(room, socket.id);
+  });
+
+  // Match Simulation Controls
+  socket.on('toss_call', ({ call }) => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p) room.match.callToss(p.franchiseId, call);
+  });
+
+  socket.on('toss_decide', ({ decision }) => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p) room.match.decideToss(p.franchiseId, decision);
+  });
+
+  socket.on('match_batting_intent', ({ intent }) => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p) room.match.setBattingIntent(p.franchiseId, intent);
+  });
+
+  socket.on('match_bowling_delivery', ({ delivery }) => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p) room.match.setBowlingDelivery(p.franchiseId, delivery);
+  });
+
+  socket.on('match_select_bowler', ({ bowlerId }, cb) => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p) {
+      const res = room.match.selectNextBowler(p.franchiseId, bowlerId);
+      if (cb) cb(res);
+    }
+  });
+
+  socket.on('match_bowl_now', () => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p?.isHost) room.match.bowlNextBall();
+  });
+
+  socket.on('match_sim_over', () => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p?.isHost) room.match.simOver();
+  });
+
+  socket.on('match_sim_innings', () => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p?.isHost) room.match.simInnings();
+  });
+
+  socket.on('match_drs_review', (_, cb) => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p) {
+      const res = room.match.requestDrsReview(p.franchiseId);
+      if (cb) cb(res);
+    }
+  });
+
+  socket.on('match_drs_dismiss', () => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p) room.match.dismissDrsPrompt();
+  });
+
+  socket.on('match_impact_sub', ({ subOutId, subInId }, cb) => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    if (room?.match && p) {
+      const res = room.match.applyImpactSub(p.franchiseId, subOutId, subInId);
+      if (cb) cb(res);
+    }
+  });
+
+  socket.on('disconnect', () => {
+    roomManager.handleDisconnect(socket.id);
+  });
+});
+
+const PORT = Number(process.env.PORT) || 3001;
+const HOST = process.env.HOST || '0.0.0.0';
+server.listen(PORT, HOST, () => {
+  console.log(`Cricket Auction & Match Simulator running on http://${HOST}:${PORT}`);
+  console.log(`Loaded ${playerDb.getAllPlayers().length} unique unassigned players across all collections.`);
+});
+
+function gracefulShutdown(signal) {
+  console.log(`Received ${signal}, shutting down cleanly...`);
+  clearInterval(cleanupInterval);
+  roomManager.shutdownAll();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

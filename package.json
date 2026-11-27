@@ -1,0 +1,26 @@
+{
+  "name": "cricket-auction-match-simulator",
+  "version": "1.0.0",
+  "description": "Online Multiplayer Cricket Auction & Ball-by-Ball Match Simulation Web Application",
+  "main": "server/index.js",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently \"node server/index.js\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix client run build",
+    "build:prod": "npm --prefix client install && npm --prefix client run build",
+    "start": "node server/index.js",
+    "test": "node server/tests/runTests.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1",
+    "uuid": "^11.1.0"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

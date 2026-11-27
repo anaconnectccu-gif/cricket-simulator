@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: cricket-auction-simulator
+    env: node
+    plan: free
+    buildCommand: npm install && npm run build:prod
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
