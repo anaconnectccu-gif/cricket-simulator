@@ -11,8 +11,8 @@
  */
 
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
-const FAST_MODEL = 'llama-3.1-8b-instant';
-const SMART_MODEL = 'llama-3.3-70b-versatile';
+const FAST_MODEL = 'openai/gpt-oss-20b';
+const SMART_MODEL = 'openai/gpt-oss-120b';
 
 const scoutCache = new Map();
 
@@ -20,7 +20,7 @@ export function isGroqEnabled() {
   return Boolean(process.env.GROQ_API_KEY && process.env.GROQ_API_KEY.trim().startsWith('gsk_'));
 }
 
-async function callGroq({ model = FAST_MODEL, messages, json = false, temperature = 0.55, maxTokens = 260, timeoutMs = 4000 }) {
+async function callGroq({ model = FAST_MODEL, messages, json = false, temperature = 0.55, maxTokens = 450, timeoutMs = 4500 }) {
   if (!isGroqEnabled()) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -29,7 +29,8 @@ async function callGroq({ model = FAST_MODEL, messages, json = false, temperatur
       model,
       messages,
       temperature,
-      max_tokens: maxTokens
+      max_tokens: maxTokens,
+      reasoning_effort: 'low'
     };
     if (json) {
       body.response_format = { type: 'json_object' };
@@ -86,8 +87,8 @@ export async function enhanceBallCommentary(meta) {
     model: FAST_MODEL,
     json: false,
     temperature: 0.72,
-    maxTokens: 90,
-    timeoutMs: 2800,
+    maxTokens: 280,
+    timeoutMs: 3200,
     messages: [
       {
         role: 'system',
@@ -147,8 +148,8 @@ export async function generatePostMatchReport(matchState) {
     model: SMART_MODEL,
     json: true,
     temperature: 0.45,
-    maxTokens: 280,
-    timeoutMs: 4500,
+    maxTokens: 520,
+    timeoutMs: 5000,
     messages: [
       {
         role: 'system',
@@ -244,8 +245,8 @@ export async function analyzeAuctionLot({ team, player, currentBid, nextBidAmoun
     model: SMART_MODEL,
     json: true,
     temperature: 0.35,
-    maxTokens: 220,
-    timeoutMs: 3800,
+    maxTokens: 480,
+    timeoutMs: 4500,
     messages: [
       {
         role: 'system',
@@ -333,8 +334,8 @@ export async function analyzeMatchTactics({ matchState, franchiseId, legalDelive
     model: FAST_MODEL,
     json: true,
     temperature: 0.35,
-    maxTokens: 160,
-    timeoutMs: 3200,
+    maxTokens: 380,
+    timeoutMs: 3800,
     messages: [
       {
         role: 'system',
