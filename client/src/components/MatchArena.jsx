@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Volume2, VolumeX, FastForward, Zap, RotateCcw, Trophy, Award, Flame, ShieldAlert, ArrowLeftRight, Droplets, Home } from 'lucide-react';
+import { Volume2, VolumeX, FastForward, Zap, RotateCcw, Trophy, Award, Flame, ShieldAlert, ArrowLeftRight, Droplets, Home, Sparkles } from 'lucide-react';
 import { socket, ballBadgeClass, speakCommentary } from '../utils/formatters.js';
 import { sfx } from '../utils/sfx.js';
 import Stadium2D from './Stadium2D.jsx';
@@ -36,6 +36,8 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true, dev
   const [subOutId, setSubOutId] = useState('');
   const [subInId, setSubInId] = useState('');
   const [subErr, setSubErr] = useState('');
+  const [tacticAdvice, setTacticAdvice] = useState(null);
+  const [tacticLoading, setTacticLoading] = useState(false);
   const lastSpokenId = useRef(null);
   const prevPhaseStatus = useRef(match?.phaseStatus);
 
@@ -47,6 +49,11 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true, dev
     }
     prevPhaseStatus.current = match?.phaseStatus;
   }, [match?.phaseStatus, sfxEnabled]);
+
+  useEffect(() => {
+    setTacticAdvice(null);
+    setTacticLoading(false);
+  }, [match?.latestBall?.id]);
 
   useEffect(() => {
     if (match?.latestBall && match.latestBall.id !== lastSpokenId.current) {
@@ -385,6 +392,17 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true, dev
                 {match.playerOfTheMatch.bowling ? ` • Bowl: ${match.playerOfTheMatch.bowling}` : ''}
               </div>
             )}
+            {match.aiReport && (
+              <div className="mt-2 bg-[#0B0F19]/80 border border-violet-400/35 rounded-xl p-3 text-xs space-y-1 max-w-2xl">
+                <div className="text-[10px] font-black uppercase tracking-wider text-violet-300 flex items-center gap-1">
+                  <Sparkles className="w-3 h-3" /> {match.aiReport.poweredBy}
+                </div>
+                <div className="font-bold text-white">{match.aiReport.headline}</div>
+                <div className="text-slate-300"><strong>Turning Point:</strong> {match.aiReport.turningPoint}</div>
+                <div className="text-slate-300"><strong>POTM Note:</strong> {match.aiReport.potmSummary}</div>
+                <div className="text-slate-400"><strong>Tactical Key:</strong> {match.aiReport.tacticalKey}</div>
+              </div>
+            )}
           </div>
           {isHost && (
             <div className="flex flex-wrap gap-2">
@@ -574,6 +592,59 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true, dev
                   </div>
                 ) : (
                   <div className="space-y-3">
+                    {(amBatting || amBowling) && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 bg-[#0B0F19] border border-violet-500/30 rounded-xl px-3 py-2">
+                        <div className="text-[11px] text-slate-300 min-w-0 flex-1">
+                          {tacticAdvice ? (
+                            <div className="space-y-0.5">
+                              <span className="font-black text-violet-300 mr-1.5">{tacticAdvice.poweredBy}:</span>
+                              {tacticAdvice.role === 'BATTING' ? (
+                                <span className="text-emerald-300 font-bold">
+                                  {tacticAdvice.suggestedIntent} ({tacticAdvice.suggestedZone})
+                                </span>
+                              ) : (
+                                <span className="text-sky-300 font-bold">
+                                  {tacticAdvice.suggestedDelivery} • {tacticAdvice.suggestedField}
+                                </span>
+                              )}
+                              <span className="text-slate-400 ml-1.5">— {tacticAdvice.reason}</span>
+                            </div>
+                          ) : (
+                            <span className="text-slate-400">Get instant AI matchup &amp; pitch read for this delivery</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {tacticAdvice && (
+                            <button
+                              onClick={() => {
+                                if (tacticAdvice.role === 'BATTING' && amBatting) {
+                                  socket.emit('match_batting_intent', { intent: tacticAdvice.suggestedIntent, zone: tacticAdvice.suggestedZone });
+                                } else if (tacticAdvice.role === 'BOWLING' && amBowling) {
+                                  socket.emit('match_bowling_delivery', { delivery: tacticAdvice.suggestedDelivery, fieldPreset: tacticAdvice.suggestedField });
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 font-black text-[11px] cursor-pointer"
+                            >
+                              Apply
+                            </button>
+                          )}
+                          <button
+                            onClick={() => {
+                              setTacticLoading(true);
+                              socket.emit('match_tactical_advice', {}, (res) => {
+                                setTacticLoading(false);
+                                if (res?.ok && res.advice) setTacticAdvice(res.advice);
+                              });
+                            }}
+                            disabled={tacticLoading}
+                            className="px-2.5 py-1 rounded-lg bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/40 text-violet-200 font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                          >
+                            <Sparkles className="w-3 h-3" /> {tacticLoading ? 'Analyzing...' : 'AI Tactical Read'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     <div className={`grid ${isStacked ? 'grid-cols-1' : 'sm:grid-cols-2'} gap-3`}>
                       {/* Batting Tactics */}
                       <div className="space-y-2">
@@ -707,7 +778,14 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true, dev
                     </span>
                     <div className="text-[10px] text-slate-500 font-mono-num mt-1">{c.overBall}</div>
                   </div>
-                  <p className="text-xs text-slate-200 leading-relaxed">{c.text}</p>
+                  <p className="text-xs text-slate-200 leading-relaxed">
+                    {c.aiEnhanced && (
+                      <span className="inline-block mr-1.5 px-1.5 py-0.2 rounded bg-violet-500/25 border border-violet-400/40 text-violet-200 text-[9px] font-black align-middle">
+                        AI TV
+                      </span>
+                    )}
+                    {c.text}
+                  </p>
                 </div>
               ))}
             </div>

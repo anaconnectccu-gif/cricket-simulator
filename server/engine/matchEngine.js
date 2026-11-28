@@ -8,6 +8,7 @@
  */
 
 import { generateBallCommentary } from './commentaryEngine.js';
+import { enhanceBallCommentary, generatePostMatchReport } from '../services/groqAI.js';
 
 export const AUTO_BALL_SECONDS = 15;
 export const BATTING_INTENTS = ['Defensive', 'Push & Rotate', 'Balanced', 'Attack', 'Slog'];
@@ -154,6 +155,7 @@ export class MatchEngine {
       resultText: null,
       winnerTeamId: null,
       playerOfTheMatch: null,
+      aiReport: null,
       captionsLog: [],
       latestBall: null
     };
@@ -1287,10 +1289,19 @@ export class MatchEngine {
         ballsRemaining: this.totalOvers * 6 - inn.legalBalls, batterRunsAfter: bStat.runs, batterBallsAfter: bStat.balls,
         isHatTrickBall, luckEvent
       });
-      this.recordCaption(inn, Math.floor((inn.legalBalls - 1) / 6), ((inn.legalBalls - 1) % 6) + 1, badge, caption, false, true, dismissalType, {
+      const entry = this.recordCaption(inn, Math.floor((inn.legalBalls - 1) / 6), ((inn.legalBalls - 1) % 6) + 1, badge, caption, false, true, dismissalType, {
         bounceY, lineX, shotAngle, shotDistance, shotLofted, fielderIdx, deliveryType, intent, zone, fieldPreset,
         batterName: batter.fullName, bowlerName: bowler.fullName, fielderName: fielder.fullName
       });
+      if (!skipBroadcast) {
+        this.scheduleAICommentaryUpgrade(entry, {
+          batterName: batter.fullName, bowlerName: bowler.fullName, fielderName: fielder.fullName,
+          runs: 0, isWicket: true, dismissalType, intent, zone, deliveryType, venue: this.state.venue,
+          inningsNum: inn.inningsNum, target: inn.target, teamScore: inn.runs, wickets: inn.wickets,
+          ballsRemaining: this.totalOvers * 6 - inn.legalBalls, batterRunsAfter: bStat.runs, batterBallsAfter: bStat.balls,
+          isHatTrickBall
+        });
+      }
 
       const maxWickets = this.isSuperOver ? 2 : 10;
       const canTriggerDrs = !skipDrs && inn.drsReviewsLeft > 0 && (dismissalType === 'LBW' || dismissalType === 'Caught') && inn.wickets <= maxWickets;
@@ -1346,17 +1357,27 @@ export class MatchEngine {
       inn.recentBalls.push(badge);
       if (inn.recentBalls.length > 12) inn.recentBalls.shift();
 
+      const ballsRemaining = this.totalOvers * 6 - inn.legalBalls;
       const caption = generateBallCommentary({
         batter, bowler, fielder, outcome: badge, runs, isWicket: false, extraType,
         isFreeHit: wasFreeHit, intent, deliveryType, venue: this.state.venue,
         inningsNum: inn.inningsNum, target: inn.target, teamScore: inn.runs, wickets: inn.wickets,
-        ballsRemaining: this.totalOvers * 6 - inn.legalBalls, batterRunsAfter: bStat.runs, batterBallsAfter: bStat.balls,
+        ballsRemaining, batterRunsAfter: bStat.runs, batterBallsAfter: bStat.balls,
         milestoneReached, isHatTrickBall, luckEvent
       });
-      this.recordCaption(inn, Math.floor((inn.legalBalls - 1) / 6), ((inn.legalBalls - 1) % 6) + 1, badge, caption, runs >= 4, false, null, {
+      const entry = this.recordCaption(inn, Math.floor((inn.legalBalls - 1) / 6), ((inn.legalBalls - 1) % 6) + 1, badge, caption, runs >= 4, false, null, {
         bounceY, lineX, shotAngle, shotDistance, shotLofted, fielderIdx, deliveryType, intent, zone, fieldPreset,
         runs, milestoneReached, wasFreeHit, batterName: batter.fullName, bowlerName: bowler.fullName, fielderName: fielder.fullName
       });
+      if (!skipBroadcast && (runs === 6 || milestoneReached || isHatTrickBall || (inn.inningsNum === 2 && ballsRemaining <= 12 && runs >= 4))) {
+        this.scheduleAICommentaryUpgrade(entry, {
+          batterName: batter.fullName, bowlerName: bowler.fullName, fielderName: fielder.fullName,
+          runs, isWicket: false, intent, zone, deliveryType, venue: this.state.venue,
+          inningsNum: inn.inningsNum, target: inn.target, teamScore: inn.runs, wickets: inn.wickets,
+          ballsRemaining, batterRunsAfter: bStat.runs, batterBallsAfter: bStat.balls,
+          milestoneReached, isHatTrickBall
+        });
+      }
 
       if (runs % 2 === 1) this.rotateStrike(inn);
     }
@@ -1419,6 +1440,17 @@ export class MatchEngine {
     this.state.latestBall = entry;
     this.state.captionsLog.unshift(entry);
     if (this.state.captionsLog.length > 150) this.state.captionsLog.pop();
+    return entry;
+  }
+
+  scheduleAICommentaryUpgrade(entry, meta) {
+    if (!entry) return;
+    enhanceBallCommentary(meta).then((aiLine) => {
+      if (!aiLine || !this.state) return;
+      entry.text = aiLine;
+      entry.aiEnhanced = true;
+      this.onBroadcast();
+    }).catch(() => {});
   }
 
   updateWinProbability(inn) {
@@ -1505,7 +1537,13 @@ export class MatchEngine {
     }
 
     this.state.playerOfTheMatch = this.calculatePOTM(inn1, inn2);
+    this.state.aiReport = null;
     this.onBroadcast();
+    generatePostMatchReport(this.state).then((report) => {
+      if (!report || !this.state || this.state.phaseStatus !== 'COMPLETED') return;
+      this.state.aiReport = report;
+      this.onBroadcast();
+    }).catch(() => {});
   }
 
   calculatePOTM(inn1, inn2) {

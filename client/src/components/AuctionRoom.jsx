@@ -13,8 +13,24 @@ export default function AuctionRoom({ roomState, playerId, sfxEnabled = true, on
   const [bidErr, setBidErr] = useState('');
   const [inspectTeamId, setInspectTeamId] = useState(null);
   const [transferModal, setTransferModal] = useState(null); // null | { tab, targetTeam, playerId }
+  const [scoutReport, setScoutReport] = useState(null);
+  const [scoutLoading, setScoutLoading] = useState(false);
 
   const player = auction.currentPlayer;
+
+  useEffect(() => {
+    setScoutReport(null);
+    setScoutLoading(false);
+  }, [player?.id]);
+
+  const requestScoutReport = () => {
+    if (!myTeam || !player || scoutLoading) return;
+    setScoutLoading(true);
+    socket.emit('auction_scout_report', {}, (res) => {
+      setScoutLoading(false);
+      if (res?.ok && res.report) setScoutReport(res.report);
+    });
+  };
   const secLeft = (auction.timeLeftMs / 1000).toFixed(1);
   const hasPassed = myTeam && auction.passedTeams.includes(myTeam.franchiseId);
   const isLeading = myTeam && auction.highestBidderId === myTeam.franchiseId;
@@ -291,9 +307,35 @@ export default function AuctionRoom({ roomState, playerId, sfxEnabled = true, on
                     >
                       <Ban className="w-4 h-4 text-rose-400" /> {hasPassed ? 'PASSED' : 'PASS'}
                     </button>
+                    <button
+                      onClick={requestScoutReport}
+                      disabled={scoutLoading}
+                      title="Get non-chatbot AI Scout Verdict & recommended max bid"
+                      className="px-3 py-3.5 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 disabled:opacity-50 border border-violet-400/40 text-violet-200 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Sparkles className="w-4 h-4 text-violet-300" /> {scoutLoading ? 'Scouting...' : 'AI Scout'}
+                    </button>
                   </div>
                 )}
               </div>
+
+              {scoutReport && (
+                <div className="bg-violet-500/10 border border-violet-400/35 rounded-xl p-3 text-xs space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-black text-violet-200 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-violet-300" />
+                      {scoutReport.poweredBy}: <span className="px-2 py-0.5 rounded bg-violet-500/25 text-white">{scoutReport.verdict}</span>
+                    </span>
+                    <div className="flex items-center gap-3 font-mono-num text-[11px]">
+                      <span className="text-amber-300 font-bold">Max Bid: {formatLakhs(scoutReport.recommendedMaxLakhs)}</span>
+                      <span className="text-emerald-300 font-bold">Venue Fit: {scoutReport.pitchFitScore}/100</span>
+                    </div>
+                  </div>
+                  <ul className="list-disc list-inside text-slate-300 space-y-0.5 text-[11px]">
+                    {(scoutReport.bullets || []).map((b, i) => <li key={i}>{b}</li>)}
+                  </ul>
+                </div>
+              )}
 
               {(canBidReason || bidErr) && (
                 <div className="flex items-center justify-between gap-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3.5 py-2">

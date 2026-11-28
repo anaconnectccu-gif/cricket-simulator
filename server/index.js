@@ -12,9 +12,27 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import cors from 'cors';
 import { Server } from 'socket.io';
+
+// Load local git-ignored .env variables (e.g. GROQ_API_KEY) without extra packages
+try {
+  const envPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.env');
+  if (fs.existsSync(envPath)) {
+    for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.+?)\s*$/);
+      if (m && !process.env[m[1]]) {
+        process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+      }
+    }
+  }
+} catch {
+  // Ignore missing/unreadable local .env
+}
+
 import { IPL_FRANCHISES, CUSTOM_STATE_PRESETS } from './data/franchises.js';
 import { playerDb } from './db/importer.js';
 import { RoomManager, normalizeRoomCode } from './roomManager.js';
+import { analyzeAuctionLot, analyzeMatchTactics, isGroqEnabled } from './services/groqAI.js';
+import { getDeliveriesForBowler } from './engine/matchEngine.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,7 +48,7 @@ app.use(express.json({ limit: '5mb' }));
 // ===========================================================================
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, totalPlayers: playerDb.getAllPlayers().length });
+  res.json({ ok: true, totalPlayers: playerDb.getAllPlayers().length, groqEnabled: isGroqEnabled() });
 });
 
 app.get('/api/franchises', (_req, res) => {
@@ -288,6 +306,26 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Non-chatbot AI Auction Lot Scout Report
+  socket.on('auction_scout_report', async (_, cb) => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    const st = room?.auction?.state;
+    if (!p || !st || !st.currentPlayer) return cb?.({ ok: false, reason: 'No active lot' });
+    const team = st.teams[p.franchiseId];
+    const chk = room.auction.canTeamBid(p.franchiseId, st.nextBidAmount);
+    const report = await analyzeAuctionLot({
+      team,
+      player: st.currentPlayer,
+      currentBid: st.currentBid,
+      nextBidAmount: st.nextBidAmount,
+      maxAllowedBid: chk.maxAllowedBid ?? team.purseRemaining,
+      maxSquadSize: st.maxSquadSize,
+      maxOverseas: st.maxOverseas
+    });
+    cb?.({ ok: true, report });
+  });
+
   // Two-Way Player Transfer Desk
   socket.on('transfer_sell', (payload, cb) => {
     const room = getRoom();
@@ -511,6 +549,23 @@ io.on('connection', (socket) => {
       const res = room.match.applyImpactSub(p.franchiseId, subOutId, subInId);
       cb?.(res);
     }
+  });
+
+  // Non-chatbot AI Pre-Ball Tactical Coach
+  socket.on('match_tactical_advice', async (_, cb) => {
+    const room = getRoom();
+    const p = room ? roomManager.getPlayerBySocket(room, socket.id) : null;
+    const mState = room?.match?.state;
+    const inn = mState?.innings?.[mState.currentInningsNum - 1];
+    if (!p || !mState || !inn) return cb?.({ ok: false, reason: 'Live match unavailable' });
+    const bowlTeam = inn.bowlingTeamId === mState.homeTeam.franchiseId ? mState.homeTeam : mState.awayTeam;
+    const bowler = bowlTeam.xi.find((x) => x.id === inn.currentBowlerId);
+    const advice = await analyzeMatchTactics({
+      matchState: mState,
+      franchiseId: p.franchiseId,
+      legalDeliveries: getDeliveriesForBowler(bowler)
+    });
+    cb?.({ ok: Boolean(advice), advice });
   });
 
   socket.on('disconnect', () => {
