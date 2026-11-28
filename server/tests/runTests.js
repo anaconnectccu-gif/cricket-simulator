@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import { IPL_FRANCHISES, CUSTOM_STATE_PRESETS } from '../data/franchises.js';
 import { playerDb } from '../db/importer.js';
@@ -315,7 +318,36 @@ for (const round of ko6.bracket.rounds) {
 assert.equal(ko6.phase, 'COMPLETED');
 assert.ok(ko6.championTeamId, '6-team knockout must crown Champion');
 
+// 6. Multi-Player Screen-Off Pause & Full Server Restart Session Recovery
+const tmpSnapPath = path.join(os.tmpdir(), `cricket_sim_test_snap_${Date.now()}.json`);
+const rmPersist = new RoomManager(mockIo, { enablePersistence: true, snapshotPath: tmpSnapPath });
+const { room: pRoom, player: p1 } = rmPersist.createRoom({ displayName: 'Alice', socketId: 's_a' });
+const p2Join = rmPersist.joinRoom({ rawCode: pRoom.code, displayName: 'Bob', socketId: 's_b' });
+rmPersist.selectFranchise(pRoom, 's_b', { franchiseId: 'KKR' });
+rmPersist.toggleReady(pRoom, 's_b');
+rmPersist.startAuction(pRoom, 's_a');
+const savedBidPlayer = pRoom.auction.state.currentPlayer?.id;
+
+// Simulate both phones screen-off / disconnect -> timer pauses cleanly
+rmPersist.handleDisconnect('s_a');
+rmPersist.handleDisconnect('s_b');
+assert.equal(pRoom.auction.getPublicState().pausedForReconnect, true, 'Auction must pause when all humans screen-off');
+
+// Simulate server restart / spin-down reloading from disk snapshot
+rmPersist.shutdownAll();
+const rmRestored = new RoomManager(mockIo, { enablePersistence: true, snapshotPath: tmpSnapPath });
+assert.ok(rmRestored.rooms.has(pRoom.code), 'Room must survive server restart from snapshot');
+const rec1 = rmRestored.reconnect({ rawCode: pRoom.code, sessionToken: p1.sessionToken, socketId: 's_a2' });
+const rec2 = rmRestored.reconnect({ rawCode: pRoom.code, sessionToken: p2Join.player.sessionToken, socketId: 's_b2' });
+assert.ok(rec1.room && !rec1.error, 'Player 1 must reconnect after restart');
+assert.ok(rec2.room && !rec2.error, 'Player 2 must reconnect after restart');
+assert.equal(rec1.room.phase, 'AUCTION', 'Restored room must resume in AUCTION phase');
+assert.equal(rec1.room.auction.state.currentPlayer?.id, savedBidPlayer, 'Same auction lot must resume');
+assert.equal(rec1.room.auction.getPublicState().pausedForReconnect, false, 'Auction resumes once humans reconnect');
+rmRestored.shutdownAll();
+try { fs.unlinkSync(tmpSnapPath); } catch {}
+
 match.stop();
 auction.stop();
-console.log(`ALL TESTS PASSED! (${allPlayers.length} players verified, Auction/Transfer/15s-Match/Knockout engines green)`);
+console.log(`ALL TESTS PASSED! (${allPlayers.length} players verified, Auction/Transfer/15s-Match/Knockout/Reconnect engines green)`);
 process.exit(0);

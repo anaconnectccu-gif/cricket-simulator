@@ -1,8 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, Check, Lock, Unlock, Users, Shield, Sparkles, Database, Play, UserX, MapPin, PlusSquare } from 'lucide-react';
+import { Copy, Check, Lock, Unlock, Users, Shield, Sparkles, Database, Play, UserX, MapPin, PlusSquare, RefreshCw, Trash2 } from 'lucide-react';
 import { socket, formatLakhs } from '../utils/formatters.js';
 
-export default function LandingAndLobby({ roomState, playerId, onCreatedOrJoined, onOpenDatabase }) {
+export default function LandingAndLobby({
+  roomState,
+  playerId,
+  savedSession,
+  autoReconnect = true,
+  reconnecting = false,
+  onToggleAutoReconnect,
+  onResumeSession,
+  onDiscardSession,
+  onCreatedOrJoined,
+  onOpenDatabase
+}) {
   const [displayName, setDisplayName] = useState('');
   const [joinCode, setJoinCode] = useState('');
   const [error, setError] = useState('');
@@ -65,6 +76,62 @@ export default function LandingAndLobby({ roomState, playerId, onCreatedOrJoined
               Draft your franchise squad in a live IPL-style bidding war, set your Playing XI, flip the coin, and battle ball-by-ball with broadcast commentary.
             </p>
           </div>
+
+          {savedSession && (
+            <div className="bg-emerald-500/10 border border-emerald-400/40 rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4 shadow-xl">
+              <div className="space-y-1">
+                <div className="text-[11px] font-black uppercase tracking-wider text-emerald-300">
+                  Saved Match / Room Session Available
+                </div>
+                <div className="text-sm font-bold text-white flex flex-wrap items-center gap-2">
+                  <span>Room <span className="font-mono-num text-amber-300">{savedSession.code}</span></span>
+                  <span className="text-slate-500">•</span>
+                  <span>{savedSession.username || 'Player'} ({savedSession.teamId || 'Team'})</span>
+                  <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[11px] text-emerald-300 font-bold">
+                    Phase: {savedSession.phase || 'ACTIVE'}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-400">
+                  Your seat, squad, purse &amp; match progress remain preserved when screen locks or browser closes.
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {onToggleAutoReconnect && (
+                  <button
+                    type="button"
+                    onClick={onToggleAutoReconnect}
+                    className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                      autoReconnect
+                        ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                        : 'bg-slate-800 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Auto-Reconnect: {autoReconnect ? 'ON' : 'OFF'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onResumeSession}
+                  disabled={reconnecting}
+                  className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-black text-xs flex items-center gap-1.5 cursor-pointer shadow-lg shadow-emerald-500/20"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${reconnecting ? 'animate-spin' : ''}`} />
+                  {reconnecting ? 'Resuming...' : 'Resume Where I Left Off'}
+                </button>
+                {onDiscardSession && (
+                  <button
+                    type="button"
+                    onClick={onDiscardSession}
+                    title="Clear saved session"
+                    className="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-rose-500/20 border border-slate-700 hover:border-rose-500/40 text-slate-400 hover:text-rose-300 text-xs font-bold cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           <div className="grid md:grid-cols-2 gap-4">
             {/* Create Private Room Card */}

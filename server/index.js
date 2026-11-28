@@ -117,14 +117,14 @@ if (fs.existsSync(distDir)) {
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: '*', methods: ['GET', 'POST'] },
-  pingInterval: 20000,
-  pingTimeout: 25000,
+  pingInterval: 25000,
+  pingTimeout: 120000,
   connectionStateRecovery: {
-    maxDisconnectionDuration: 2 * 60 * 1000
+    maxDisconnectionDuration: 10 * 60 * 1000
   }
 });
 
-const roomManager = new RoomManager(io);
+const roomManager = new RoomManager(io, { enablePersistence: true });
 const cleanupInterval = setInterval(() => roomManager.cleanupStaleRooms(), 15 * 60 * 1000);
 
 io.on('connection', (socket) => {
@@ -187,10 +187,14 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('client_ping', (_, cb) => {
+    cb?.({ ok: true, ts: Date.now() });
+  });
+
   socket.on('reconnect_room', ({ code, sessionToken }, cb) => {
     const res = roomManager.reconnect({ rawCode: code, sessionToken, socketId: socket.id });
     if (res.error) {
-      if (cb) cb({ ok: false, error: res.error });
+      if (cb) cb({ ok: false, error: res.error, permanent: Boolean(res.permanent) });
       return;
     }
     activeRoomCode = res.room.code;

@@ -8,3 +8,5 @@ client/dist/
 npm-debug.log*
 .DS_Store
 Thumbs.db
+server/data/roomsSnapshot.json
+server/data/*.tmp

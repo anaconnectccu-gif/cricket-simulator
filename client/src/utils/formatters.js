@@ -2,6 +2,11 @@ import { io } from 'socket.io-client';
 
 export const socket = io('/', {
   autoConnect: true,
+  reconnection: true,
+  reconnectionAttempts: Infinity,
+  reconnectionDelay: 800,
+  reconnectionDelayMax: 4000,
+  timeout: 20000,
   transports: ['websocket', 'polling']
 });
 

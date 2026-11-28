@@ -110,6 +110,8 @@ export class MatchEngine {
     this.onBroadcast = onBroadcast;
     this.autoTimer = null;
     this.tossTimer = null;
+    this.inningsBreakTimer = null;
+    this.systemPaused = false;
 
     const tossCaller = Math.random() < 0.5 ? 'away' : 'home';
     this.state = {
@@ -189,13 +191,94 @@ export class MatchEngine {
   stop() {
     if (this.autoTimer) clearInterval(this.autoTimer);
     if (this.tossTimer) clearTimeout(this.tossTimer);
+    if (this.inningsBreakTimer) clearTimeout(this.inningsBreakTimer);
     this.autoTimer = null;
     this.tossTimer = null;
+    this.inningsBreakTimer = null;
+  }
+
+  setSystemPaused(paused) {
+    const next = Boolean(paused);
+    if (this.systemPaused === next) return;
+    this.systemPaused = next;
+    if (next) {
+      if (this.tossTimer) {
+        clearTimeout(this.tossTimer);
+        this.tossTimer = null;
+      }
+    } else {
+      this.scheduleAITossStepIfNeeded();
+      if (this.state?.phaseStatus === 'INNINGS_BREAK' && !this.inningsBreakTimer) {
+        this.inningsBreakTimer = setTimeout(() => {
+          this.inningsBreakTimer = null;
+          if (this.state?.phaseStatus === 'INNINGS_BREAK' && !this.systemPaused) {
+            const firstBatId = this.state.innings[0]?.battingTeamId;
+            const nextBat = firstBatId === this.homeTeam.franchiseId ? this.awayTeam : this.homeTeam;
+            const nextBowl = nextBat.franchiseId === this.homeTeam.franchiseId ? this.awayTeam : this.homeTeam;
+            const target = (this.state.innings[0]?.runs || 0) + 1;
+            this.startInnings(2, nextBat, nextBowl, target);
+          }
+        }, 1200);
+      }
+    }
+    this.onBroadcast();
+  }
+
+  toSnapshot() {
+    return {
+      matchId: this.matchId,
+      totalOvers: this.totalOvers,
+      maxBowlerOvers: this.maxBowlerOvers,
+      isSuperOver: this.isSuperOver,
+      impactPlayerRule: this.impactPlayerRule,
+      dewFactor: this.dewFactor,
+      homeTeam: this.homeTeam,
+      awayTeam: this.awayTeam,
+      state: this.state
+    };
+  }
+
+  static fromSnapshot(snapshot, onBroadcast, systemPaused = false) {
+    const engine = Object.create(MatchEngine.prototype);
+    engine.matchId = snapshot.matchId;
+    engine.homeTeam = snapshot.homeTeam;
+    engine.awayTeam = snapshot.awayTeam;
+    engine.totalOvers = snapshot.totalOvers;
+    engine.maxBowlerOvers = snapshot.maxBowlerOvers;
+    engine.isSuperOver = Boolean(snapshot.isSuperOver);
+    engine.impactPlayerRule = Boolean(snapshot.impactPlayerRule);
+    engine.dewFactor = Boolean(snapshot.dewFactor);
+    engine.onBroadcast = onBroadcast;
+    engine.autoTimer = null;
+    engine.tossTimer = null;
+    engine.inningsBreakTimer = null;
+    engine.systemPaused = Boolean(systemPaused);
+    engine.state = snapshot.state;
+
+    if (engine.state && engine.state.phaseStatus !== 'COMPLETED') {
+      engine.startAutoLoop();
+      if (!engine.systemPaused) {
+        engine.scheduleAITossStepIfNeeded();
+        if (engine.state.phaseStatus === 'INNINGS_BREAK') {
+          engine.inningsBreakTimer = setTimeout(() => {
+            engine.inningsBreakTimer = null;
+            if (engine.state?.phaseStatus === 'INNINGS_BREAK' && !engine.systemPaused) {
+              const firstBatId = engine.state.innings[0]?.battingTeamId;
+              const nextBat = firstBatId === engine.homeTeam.franchiseId ? engine.awayTeam : engine.homeTeam;
+              const nextBowl = nextBat.franchiseId === engine.homeTeam.franchiseId ? engine.awayTeam : engine.homeTeam;
+              const target = (engine.state.innings[0]?.runs || 0) + 1;
+              engine.startInnings(2, nextBat, nextBowl, target);
+            }
+          }, 1200);
+        }
+      }
+    }
+    return engine;
   }
 
   scheduleAITossStepIfNeeded() {
     if (this.tossTimer) clearTimeout(this.tossTimer);
-    if (!this.state) return;
+    if (!this.state || this.systemPaused) return;
 
     if (this.state.phaseStatus === 'TOSS_CALL') {
       const caller = this.getTeamObj(this.state.toss.callerTeamId);
@@ -437,7 +520,7 @@ export class MatchEngine {
   startAutoLoop() {
     if (this.autoTimer) clearInterval(this.autoTimer);
     this.autoTimer = setInterval(() => {
-      if (!this.state || this.state.phaseStatus !== 'LIVE') return;
+      if (!this.state || this.systemPaused || this.state.phaseStatus !== 'LIVE') return;
       const inn = this.getActiveInnings();
       if (!inn) return;
 
@@ -1459,6 +1542,9 @@ export class MatchEngine {
   }
 
   getPublicState() {
-    return this.state;
+    return {
+      ...this.state,
+      pausedForReconnect: Boolean(this.systemPaused)
+    };
   }
 }

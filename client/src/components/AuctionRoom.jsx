@@ -106,8 +106,13 @@ export default function AuctionRoom({ roomState, playerId, sfxEnabled = true, on
             <div className="text-xs font-bold text-amber-400 uppercase tracking-wider">
               {auction.round === 'ACCELERATED' ? 'Accelerated Round' : 'Main Auction'} • {player?.auctionSet || 'Complete'}
             </div>
-            <div className="text-xs text-slate-400 font-mono-num">
-              Room {roomState.code} • Lot {auction.currentIndex + 1}/{auction.totalInQueue} • Strict Cap: {maxCap}/11
+            <div className="text-xs text-slate-400 font-mono-num flex flex-wrap items-center gap-2">
+              <span>Room {roomState.code} • Lot {auction.currentIndex + 1}/{auction.totalInQueue} • Strict Cap: {maxCap}/11</span>
+              {auction.pausedForReconnect && (
+                <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 font-bold">
+                  Clock Paused (Waiting for Reconnect)
+                </span>
+              )}
             </div>
           </div>
         </div>

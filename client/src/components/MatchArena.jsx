@@ -276,6 +276,11 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true, dev
                 )}
                 <span>•</span>
                 <span>DRS: <strong className="text-sky-300 font-mono-num">{inn.drsReviewsLeft}</strong></span>
+                {match.pausedForReconnect && (
+                  <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 font-bold">
+                    Timer Paused (Reconnect)
+                  </span>
+                )}
                 <span>•</span>
                 <span className="truncate max-w-[180px]">{(match.venue || '').split(',')[0]}</span>
               </div>

@@ -45,7 +45,50 @@ export class AuctionEngine {
     this.onBroadcast = onBroadcast;
     this.timerInterval = null;
     this.aiTimeout = null;
+    this.lotTimeout = null;
+    this.systemPaused = false;
     this.state = null;
+  }
+
+  setSystemPaused(paused) {
+    const next = Boolean(paused);
+    if (this.systemPaused === next) return;
+    this.systemPaused = next;
+    if (next) {
+      if (this.aiTimeout) {
+        clearTimeout(this.aiTimeout);
+        this.aiTimeout = null;
+      }
+    } else {
+      this.scheduleAITakeoverBid();
+      if (this.state && (this.state.gavelStage === 'SOLD' || this.state.gavelStage === 'UNSOLD') && !this.lotTimeout) {
+        this.lotTimeout = setTimeout(() => {
+          if (!this.state || this.state.status === 'COMPLETED' || this.systemPaused) return;
+          this.advanceToNextPlayer();
+        }, 1200);
+      }
+    }
+    this.onBroadcast();
+  }
+
+  toSnapshot() {
+    return this.state;
+  }
+
+  static fromSnapshot(room, snapshot, onBroadcast) {
+    const engine = new AuctionEngine(room, onBroadcast);
+    engine.state = snapshot;
+    engine.systemPaused = room.players ? room.players.filter((p) => !p.leftServer).every((p) => !p.connected) : false;
+    if (engine.state && engine.state.status !== 'COMPLETED') {
+      engine.startLoop();
+      if ((engine.state.gavelStage === 'SOLD' || engine.state.gavelStage === 'UNSOLD') && !engine.systemPaused) {
+        engine.lotTimeout = setTimeout(() => {
+          if (!engine.state || engine.state.status === 'COMPLETED' || engine.systemPaused) return;
+          engine.advanceToNextPlayer();
+        }, 1200);
+      }
+    }
+    return engine;
   }
 
   start() {
@@ -113,7 +156,7 @@ export class AuctionEngine {
   startLoop() {
     if (this.timerInterval) clearInterval(this.timerInterval);
     this.timerInterval = setInterval(() => {
-      if (!this.state || this.state.status === 'PAUSED' || this.state.status === 'COMPLETED') return;
+      if (!this.state || this.systemPaused || this.state.status === 'PAUSED' || this.state.status === 'COMPLETED') return;
       if (!this.state.currentPlayer) return;
       if (this.state.gavelStage === 'SOLD' || this.state.gavelStage === 'UNSOLD') return;
 
@@ -219,7 +262,7 @@ export class AuctionEngine {
 
   scheduleAITakeoverBid() {
     if (this.aiTimeout) clearTimeout(this.aiTimeout);
-    if (!this.state || this.state.status === 'PAUSED' || this.state.status === 'COMPLETED' || !this.state.currentPlayer) return;
+    if (!this.state || this.systemPaused || this.state.status === 'PAUSED' || this.state.status === 'COMPLETED' || !this.state.currentPlayer) return;
     const hasAI = Object.values(this.state.teams).some((t) => t.isAI && t.squad.length < MAX_SQUAD_SIZE);
     if (!hasAI) return;
 
@@ -557,7 +600,8 @@ export class AuctionEngine {
       lastEvent: this.state.lastEvent,
       minSquadSize: this.state.minSquadSize,
       maxSquadSize: this.state.maxSquadSize,
-      maxOverseas: this.state.maxOverseas
+      maxOverseas: this.state.maxOverseas,
+      pausedForReconnect: Boolean(this.systemPaused)
     };
   }
 }

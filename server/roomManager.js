@@ -7,12 +7,16 @@
  * - Persists up to 100 chat messages across all phases + explicit Leave Server AI takeover
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
 import { IPL_FRANCHISES, CUSTOM_STATE_PRESETS } from './data/franchises.js';
 import { playerDb } from './db/importer.js';
 import { AuctionEngine, MAX_SQUAD_SIZE, MIN_BASE_RESERVE_LAKHS, formatLakhs, recomputeTeamCounters } from './engine/auctionEngine.js';
 import { MatchEngine, autoSelectPlayingXI } from './engine/matchEngine.js';
 import { TournamentEngine } from './engine/tournamentEngine.js';
+
+const DEFAULT_SNAPSHOT_PATH = new URL('./data/roomsSnapshot.json', import.meta.url);
 
 function generateHyphenatedCode(existingSet) {
   for (let attempt = 0; attempt < 200; attempt++) {
@@ -29,9 +33,132 @@ export function normalizeRoomCode(raw) {
 }
 
 export class RoomManager {
-  constructor(io) {
+  constructor(io, { enablePersistence = false, snapshotPath = DEFAULT_SNAPSHOT_PATH } = {}) {
     this.io = io;
     this.rooms = new Map();
+    this.enablePersistence = enablePersistence;
+    this.snapshotPath = snapshotPath;
+    this.persistTimer = null;
+    if (this.enablePersistence) {
+      this.loadSnapshots();
+    }
+  }
+
+  schedulePersist(delayMs = 1200) {
+    if (!this.enablePersistence || this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.saveSnapshotNow();
+    }, delayMs);
+    this.persistTimer.unref?.();
+  }
+
+  serializeRoom(room) {
+    return {
+      code: room.code,
+      phase: room.phase,
+      locked: room.locked,
+      createdAt: room.createdAt,
+      lastActivityAt: room.lastActivityAt,
+      config: room.config,
+      players: room.players.map((p) => ({ ...p, connected: false, socketId: null })),
+      kickedTokens: Array.from(room.kickedTokens || []),
+      chatMessages: room.chatMessages || [],
+      franchises: room.franchises || [],
+      playerPool: room.auction ? [] : (room.playerPool || []),
+      transfers: room.transfers || { listings: [], requests: [] },
+      squadsSetup: room.squadsSetup || {},
+      activeFixtureId: room.activeFixtureId || null,
+      auction: room.auction ? room.auction.toSnapshot() : null,
+      match: room.match ? room.match.toSnapshot() : null,
+      tournament: room.tournament ? room.tournament.toSnapshot() : null
+    };
+  }
+
+  saveSnapshotNow() {
+    if (!this.enablePersistence || !this.snapshotPath) return;
+    try {
+      const targetUrl = this.snapshotPath instanceof URL ? this.snapshotPath : path.resolve(String(this.snapshotPath));
+      const payload = {
+        savedAt: Date.now(),
+        rooms: Array.from(this.rooms.values()).map((r) => this.serializeRoom(r))
+      };
+      const tmpPath = this.snapshotPath instanceof URL
+        ? new URL(`${this.snapshotPath.href}.tmp`)
+        : `${targetUrl}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+      fs.renameSync(tmpPath, targetUrl);
+    } catch {
+      // Non-fatal persistence safeguard
+    }
+  }
+
+  loadSnapshots() {
+    if (!this.snapshotPath) return;
+    try {
+      const targetUrl = this.snapshotPath instanceof URL ? this.snapshotPath : path.resolve(String(this.snapshotPath));
+      if (!fs.existsSync(targetUrl)) return;
+      const raw = JSON.parse(fs.readFileSync(targetUrl, 'utf8'));
+      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+      for (const s of raw.rooms || []) {
+        if (!s?.code || (s.lastActivityAt || s.createdAt || 0) < cutoff) continue;
+        const room = {
+          code: s.code,
+          phase: s.phase || 'LOBBY',
+          locked: Boolean(s.locked),
+          createdAt: s.createdAt || Date.now(),
+          lastActivityAt: s.lastActivityAt || Date.now(),
+          config: s.config,
+          players: (s.players || []).map((p) => ({ ...p, connected: false, socketId: null })),
+          kickedTokens: new Set(s.kickedTokens || []),
+          chatMessages: s.chatMessages || [],
+          franchises: s.franchises || [],
+          playerPool: s.playerPool || [],
+          auction: null,
+          transfers: s.transfers || { listings: [], requests: [] },
+          squadsSetup: s.squadsSetup || {},
+          match: null,
+          activeFixtureId: s.activeFixtureId || null,
+          tournament: null
+        };
+        if (s.auction) {
+          room.auction = AuctionEngine.fromSnapshot(room, s.auction, () => {
+            if (room.auction?.state?.status === 'COMPLETED' && room.phase === 'AUCTION') {
+              this.transitionToSquadSetup(room);
+            } else {
+              this.broadcastRoom(room);
+            }
+          });
+        }
+        if (s.tournament) {
+          room.tournament = TournamentEngine.fromSnapshot(s.tournament);
+        }
+        if (s.match) {
+          room.match = MatchEngine.fromSnapshot(s.match, () => {
+            if (room.match?.state?.phaseStatus === 'COMPLETED' && room.activeFixtureId && room.tournament) {
+              room.tournament.recordMatchResult(room.activeFixtureId, room.match.state);
+            }
+            this.broadcastRoom(room);
+          }, true);
+        }
+        this.rooms.set(room.code, room);
+      }
+      if (this.rooms.size > 0) {
+        console.log(`Restored ${this.rooms.size} active room(s) from snapshot.`);
+      }
+    } catch {
+      // Ignore corrupt snapshot gracefully
+    }
+  }
+
+  syncPresenceTimers(room) {
+    const anyHumanOnline = room.players.some((p) => !p.leftServer && p.connected);
+    if (room.auction && room.phase === 'AUCTION') {
+      room.auction.setSystemPaused(!anyHumanOnline);
+    }
+    if (room.match && room.phase === 'MATCH') {
+      room.match.setSystemPaused(!anyHumanOnline);
+    }
   }
 
   createRoom({ displayName, socketId }) {
@@ -86,6 +213,7 @@ export class RoomManager {
     };
 
     this.rooms.set(code, room);
+    this.saveSnapshotNow();
     return { room, player: host };
   }
 
@@ -127,15 +255,18 @@ export class RoomManager {
 
   reconnect({ rawCode, sessionToken, socketId }) {
     const code = normalizeRoomCode(rawCode);
-    if (!code || !this.rooms.has(code)) return { error: 'Room not found' };
+    if (!code) return { error: 'Invalid room code', permanent: true };
+    if (!this.rooms.has(code)) return { error: 'Room has ended or expired.', permanent: true };
     const room = this.rooms.get(code);
-    if (room.kickedTokens.has(sessionToken)) return { error: 'You were removed from this room.' };
+    if (room.kickedTokens.has(sessionToken)) return { error: 'You were removed from this room.', permanent: true };
     const player = room.players.find((p) => p.sessionToken === sessionToken && !p.leftServer);
-    if (!player) return { error: 'Session expired' };
+    if (!player) return { error: 'Session expired or already left.', permanent: true };
 
     player.socketId = socketId;
     player.connected = true;
     room.lastActivityAt = Date.now();
+    this.syncPresenceTimers(room);
+    this.saveSnapshotNow();
     this.broadcastRoom(room);
     return { room, player };
   }
@@ -145,6 +276,8 @@ export class RoomManager {
       const p = room.players.find((x) => x.socketId === socketId);
       if (p && !p.leftServer) {
         p.connected = false;
+        this.syncPresenceTimers(room);
+        this.schedulePersist(400);
         this.broadcastRoom(room);
       }
     }
@@ -747,7 +880,7 @@ export class RoomManager {
     return { ok: true };
   }
 
-  cleanupStaleRooms(maxIdleMs = 2 * 60 * 60 * 1000) {
+  cleanupStaleRooms(maxIdleMs = 24 * 60 * 60 * 1000) {
     const now = Date.now();
     for (const [code, room] of this.rooms.entries()) {
       const anyConnected = room.players.some((p) => p.connected);
@@ -758,9 +891,17 @@ export class RoomManager {
         this.rooms.delete(code);
       }
     }
+    this.saveSnapshotNow();
   }
 
   shutdownAll() {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (this.enablePersistence) {
+      this.saveSnapshotNow();
+    }
     for (const room of this.rooms.values()) {
       if (room.auction) room.auction.stop();
       if (room.match) room.match.stop();
@@ -885,6 +1026,7 @@ export class RoomManager {
   }
 
   broadcastRoom(room) {
+    this.schedulePersist();
     this.io.to(room.code).emit('room_state', this.getPublicRoomState(room));
   }
 }

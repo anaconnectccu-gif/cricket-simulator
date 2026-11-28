@@ -403,4 +403,32 @@ export class TournamentEngine {
       leaders: { orangeCap, purpleCap, mostSixes }
     };
   }
+
+  toSnapshot() {
+    return {
+      totalOvers: this.totalOvers,
+      mode: this.mode,
+      teamsMeta: this.teamsMeta,
+      standings: this.standings,
+      fixtures: this.fixtures,
+      bracket: this.bracket,
+      phase: this.phase,
+      championTeamId: this.championTeamId,
+      playerStats: this.playerStats
+    };
+  }
+
+  static fromSnapshot(snapshot) {
+    const t = Object.create(TournamentEngine.prototype);
+    t.totalOvers = snapshot.totalOvers;
+    t.mode = snapshot.mode;
+    t.teamsMeta = snapshot.teamsMeta || {};
+    t.standings = snapshot.standings || {};
+    t.fixtures = snapshot.fixtures || [];
+    t.bracket = snapshot.bracket || null;
+    t.phase = snapshot.phase || 'LEAGUE';
+    t.championTeamId = snapshot.championTeamId || null;
+    t.playerStats = snapshot.playerStats || {};
+    return t;
+  }
 }

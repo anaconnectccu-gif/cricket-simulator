@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Volume2, VolumeX, Monitor, Tablet, Smartphone, Sparkles, LogOut } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Volume2, VolumeX, Monitor, Tablet, Smartphone, Sparkles, LogOut, RefreshCw, WifiOff } from 'lucide-react';
 import { socket } from './utils/formatters.js';
 import LandingAndLobby from './components/LandingAndLobby.jsx';
 import AuctionRoom from './components/AuctionRoom.jsx';
@@ -11,10 +11,26 @@ import RoomChatDrawer from './components/RoomChatDrawer.jsx';
 
 const SESSION_KEY = 'cricket_sim_private_session_v1';
 const DEVICE_KEY = 'cricket_sim_device_mode_v1';
+const AUTO_RECONNECT_KEY = 'cricket_sim_auto_reconnect_v1';
+
+function readSavedSession() {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed?.code && parsed?.sessionToken ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 export default function App() {
   const [roomState, setRoomState] = useState(null);
   const [playerId, setPlayerId] = useState(null);
+  const [savedSession, setSavedSession] = useState(() => readSavedSession());
+  const [autoReconnect, setAutoReconnect] = useState(() => localStorage.getItem(AUTO_RECONNECT_KEY) !== 'false');
+  const [reconnecting, setReconnecting] = useState(() => Boolean(readSavedSession()) && localStorage.getItem(AUTO_RECONNECT_KEY) !== 'false');
+  const [reconnectNotice, setReconnectNotice] = useState('');
   const [showDatabase, setShowDatabase] = useState(false);
   const [showLeaveModal, setShowLeaveModal] = useState(false);
   const [kickedMsg, setKickedMsg] = useState('');
@@ -23,43 +39,140 @@ export default function App() {
   const [socketConnected, setSocketConnected] = useState(socket.connected);
   const [deviceMode, setDeviceMode] = useState(() => localStorage.getItem(DEVICE_KEY) || 'auto'); // auto | mobile | tablet | pc
 
+  const autoReconnectRef = useRef(autoReconnect);
+  const roomStateRef = useRef(roomState);
+  const reconnectInFlightRef = useRef(false);
+
+  useEffect(() => {
+    autoReconnectRef.current = autoReconnect;
+  }, [autoReconnect]);
+
+  useEffect(() => {
+    roomStateRef.current = roomState;
+  }, [roomState]);
+
   const changeDeviceMode = (mode) => {
     setDeviceMode(mode);
     localStorage.setItem(DEVICE_KEY, mode);
   };
 
+  const toggleAutoReconnect = () => {
+    setAutoReconnect((prev) => {
+      const next = !prev;
+      localStorage.setItem(AUTO_RECONNECT_KEY, String(next));
+      autoReconnectRef.current = next;
+      return next;
+    });
+  };
+
+  const persistSessionMeta = useCallback((patch) => {
+    const prev = readSavedSession() || {};
+    const next = { ...prev, ...patch, updatedAt: Date.now() };
+    if (!next.code || !next.sessionToken) return;
+    localStorage.setItem(SESSION_KEY, JSON.stringify(next));
+    setSavedSession(next);
+  }, []);
+
+  const clearSavedSession = useCallback(() => {
+    localStorage.removeItem(SESSION_KEY);
+    setSavedSession(null);
+    setReconnectNotice('');
+    setReconnecting(false);
+  }, []);
+
+  // Keep savedSession phase & team synchronized whenever live roomState updates
   useEffect(() => {
-    const attemptReconnect = () => {
+    if (!roomState || !playerId) return;
+    const me = roomState.players?.find((p) => p.playerId === playerId);
+    persistSessionMeta({
+      code: roomState.code,
+      playerId,
+      username: me?.displayName,
+      teamId: me?.franchiseId,
+      phase: roomState.phase
+    });
+  }, [roomState, playerId, persistSessionMeta]);
+
+  const performReconnect = useCallback(({ manual = false } = {}) => {
+    const saved = readSavedSession();
+    if (!saved) {
+      setReconnecting(false);
+      return;
+    }
+    if (!manual && !autoReconnectRef.current && !roomStateRef.current) {
+      setReconnecting(false);
+      return;
+    }
+    if (reconnectInFlightRef.current) return;
+
+    reconnectInFlightRef.current = true;
+    setReconnecting(true);
+
+    if (!socket.connected) {
+      socket.connect();
+      reconnectInFlightRef.current = false;
+      setReconnectNotice('Connecting to game server...');
+      return;
+    }
+
+    socket.timeout(7000).emit('reconnect_room', { code: saved.code, sessionToken: saved.sessionToken }, (err, res) => {
+      reconnectInFlightRef.current = false;
+      if (err) {
+        // Transient timeout (e.g. cold Render server wake-up or waking phone): NEVER wipe session!
+        setReconnectNotice(`Server waking up / network busy for room ${saved.code}. Retrying...`);
+        return;
+      }
+      if (res?.ok) {
+        setKickedMsg('');
+        setReconnectNotice('');
+        setReconnecting(false);
+        setPlayerId(res.playerId);
+        setRoomState(res.roomState);
+        persistSessionMeta({
+          code: res.code,
+          playerId: res.playerId,
+          sessionToken: res.sessionToken,
+          username: res.username,
+          teamId: res.teamId,
+          phase: res.roomState?.phase
+        });
+      } else if (res?.permanent) {
+        clearSavedSession();
+        setRoomState(null);
+        setPlayerId(null);
+        setKickedMsg(res.error || 'Your previous room session has ended.');
+      } else {
+        setReconnecting(false);
+        setReconnectNotice(res?.error || 'Could not sync room yet — tap Reconnect to retry.');
+      }
+    });
+  }, [clearSavedSession, persistSessionMeta]);
+
+  useEffect(() => {
+    const onConnect = () => {
       setSocketConnected(true);
-      const saved = localStorage.getItem(SESSION_KEY);
-      if (!saved) return;
-      try {
-        const parsed = JSON.parse(saved);
-        if (parsed?.code && parsed?.sessionToken) {
-          socket.emit('reconnect_room', { code: parsed.code, sessionToken: parsed.sessionToken }, (res) => {
-            if (res?.ok) {
-              setPlayerId(res.playerId);
-              setRoomState(res.roomState);
-            } else {
-              localStorage.removeItem(SESSION_KEY);
-              setRoomState(null);
-              setPlayerId(null);
-            }
-          });
-        }
-      } catch {
-        localStorage.removeItem(SESSION_KEY);
+      const hasSession = Boolean(readSavedSession());
+      if (hasSession && (autoReconnectRef.current || roomStateRef.current)) {
+        performReconnect({ manual: Boolean(roomStateRef.current) });
       }
     };
 
-    const onDisconnect = () => setSocketConnected(false);
+    const onDisconnect = () => {
+      setSocketConnected(false);
+      reconnectInFlightRef.current = false;
+      if (readSavedSession() && (autoReconnectRef.current || roomStateRef.current)) {
+        setReconnectNotice('Connection paused (screen off / network switch) — auto-reconnecting...');
+      }
+    };
 
     const onRoomState = (nextState) => {
       setRoomState(nextState);
+      setReconnecting(false);
+      setReconnectNotice('');
     };
 
     const onKicked = ({ reason }) => {
-      localStorage.removeItem(SESSION_KEY);
+      clearSavedSession();
       setRoomState(null);
       setPlayerId(null);
       setKickedMsg(reason || 'You were removed from the room.');
@@ -72,35 +185,83 @@ export default function App() {
       }, 2800);
     };
 
-    socket.on('connect', attemptReconnect);
+    // Recover seamlessly after 15s-30s mobile screen timeout, tab switch, or app resume
+    const handleWakeResume = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const saved = readSavedSession();
+      if (!saved) return;
+      if (!autoReconnectRef.current && !roomStateRef.current) return;
+
+      if (!socket.connected) {
+        setSocketConnected(false);
+        socket.connect();
+        performReconnect({ manual: Boolean(roomStateRef.current) });
+        return;
+      }
+
+      // Probe for a half-open dead socket left over from mobile screen sleep
+      socket.timeout(1800).emit('client_ping', {}, (err, ack) => {
+        if (err || !ack?.ok) {
+          setSocketConnected(false);
+          socket.disconnect();
+          socket.connect();
+        } else {
+          setSocketConnected(true);
+          performReconnect({ manual: true });
+        }
+      });
+    };
+
+    socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
     socket.on('room_state', onRoomState);
     socket.on('kicked', onKicked);
     socket.on('room_reaction', onReaction);
 
-    if (socket.connected) {
-      attemptReconnect();
+    document.addEventListener('visibilitychange', handleWakeResume);
+    window.addEventListener('pageshow', handleWakeResume);
+    window.addEventListener('focus', handleWakeResume);
+    window.addEventListener('online', handleWakeResume);
+
+    if (socket.connected && readSavedSession() && autoReconnectRef.current) {
+      performReconnect({ manual: false });
     }
 
+    // Gentle retry loop while awaiting cold-start server wake or flaky cellular restore
+    const retryTimer = setInterval(() => {
+      const saved = readSavedSession();
+      if (!saved || !autoReconnectRef.current) return;
+      if (!roomStateRef.current || !socket.connected) {
+        performReconnect({ manual: false });
+      }
+    }, 3500);
+
     return () => {
-      socket.off('connect', attemptReconnect);
+      clearInterval(retryTimer);
+      socket.off('connect', onConnect);
       socket.off('disconnect', onDisconnect);
       socket.off('room_state', onRoomState);
       socket.off('kicked', onKicked);
       socket.off('room_reaction', onReaction);
+      document.removeEventListener('visibilitychange', handleWakeResume);
+      window.removeEventListener('pageshow', handleWakeResume);
+      window.removeEventListener('focus', handleWakeResume);
+      window.removeEventListener('online', handleWakeResume);
     };
-  }, []);
+  }, [clearSavedSession, performReconnect]);
 
   const handleCreatedOrJoined = ({ code, playerId: pid, sessionToken, username, teamId, roomState: initialRoom }) => {
     setKickedMsg('');
+    setReconnectNotice('');
+    setReconnecting(false);
     setPlayerId(pid);
     setRoomState(initialRoom);
-    localStorage.setItem(SESSION_KEY, JSON.stringify({ code, playerId: pid, sessionToken, username, teamId }));
+    persistSessionMeta({ code, playerId: pid, sessionToken, username, teamId, phase: initialRoom?.phase });
   };
 
   const confirmLeaveServer = () => {
     setShowLeaveModal(false);
-    localStorage.removeItem(SESSION_KEY);
+    clearSavedSession();
     socket.emit('leave_room', {}, () => {
       setRoomState(null);
       setPlayerId(null);
@@ -150,6 +311,30 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            {/* Auto-Reconnect Option Toggle + Manual Reconnect */}
+            <button
+              onClick={toggleAutoReconnect}
+              title="Automatically resume room after screen timeout, refresh, or leaving browser"
+              className={`text-[10px] px-2 py-1 rounded-lg border font-bold flex items-center gap-1 cursor-pointer transition ${
+                autoReconnect
+                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                  : 'bg-slate-800 border-slate-700 text-slate-400'
+              }`}
+            >
+              <RefreshCw className={`w-3 h-3 ${reconnecting ? 'animate-spin' : ''}`} />
+              <span>Auto-Reconnect: {autoReconnect ? 'ON' : 'OFF'}</span>
+            </button>
+
+            {(!socketConnected || (savedSession && !roomState)) && (
+              <button
+                onClick={() => performReconnect({ manual: true })}
+                title="Reconnect immediately to your room"
+                className="text-[10px] px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-black flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" /> Reconnect Now
+              </button>
+            )}
+
             {/* Manual Device Mode Switcher */}
             <div className="flex items-center bg-[#131A2A] border border-slate-800 rounded-lg p-0.5 text-[10px] font-bold">
               {[
@@ -198,6 +383,33 @@ export default function App() {
         </div>
       </header>
 
+      {(reconnectNotice || (reconnecting && savedSession && !roomState)) && (
+        <div className="max-w-2xl mx-auto mt-3 px-4 py-2.5 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs flex flex-wrap items-center justify-between gap-2 font-semibold">
+          <div className="flex items-center gap-2">
+            <WifiOff className="w-4 h-4 shrink-0 text-amber-300" />
+            <span>
+              {reconnectNotice || `Resuming Room ${savedSession?.code} (${savedSession?.phase || 'SESSION'}) where you left off...`}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => performReconnect({ manual: true })}
+              className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-black cursor-pointer"
+            >
+              Reconnect Now
+            </button>
+            {!roomState && (
+              <button
+                onClick={clearSavedSession}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {kickedMsg && (
         <div className="max-w-xl mx-auto mt-4 px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs text-center font-semibold">
           {kickedMsg}
@@ -212,6 +424,12 @@ export default function App() {
               <LandingAndLobby
                 roomState={roomState}
                 playerId={playerId}
+                savedSession={savedSession}
+                autoReconnect={autoReconnect}
+                reconnecting={reconnecting}
+                onToggleAutoReconnect={toggleAutoReconnect}
+                onResumeSession={() => performReconnect({ manual: true })}
+                onDiscardSession={clearSavedSession}
                 onCreatedOrJoined={handleCreatedOrJoined}
                 onOpenDatabase={() => setShowDatabase(true)}
               />
