@@ -22,7 +22,12 @@ export default function MatchArena({ roomState, playerId, sfxEnabled = true, dev
   const isHost = Boolean(me?.isHost);
 
   const [ttsEnabled, setTtsEnabled] = useState(false);
-  const [activeTab, setActiveTab] = useState('LIVE'); // LIVE | SCORECARD | ANALYTICS
+  const tabStorageKey = `cricket_sim_match_tab_${roomState.code}_${match.matchId}`;
+  const [activeTab, setActiveTabState] = useState(() => sessionStorage.getItem(tabStorageKey) || 'LIVE'); // LIVE | SCORECARD | ANALYTICS
+  const setActiveTab = (tab) => {
+    setActiveTabState(tab);
+    sessionStorage.setItem(tabStorageKey, tab);
+  };
   const [bowlerErr, setBowlerErr] = useState('');
   const [batterErr, setBatterErr] = useState('');
   const [tossErr, setTossErr] = useState('');

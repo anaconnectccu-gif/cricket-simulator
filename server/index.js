@@ -191,10 +191,17 @@ io.on('connection', (socket) => {
     cb?.({ ok: true, ts: Date.now() });
   });
 
-  socket.on('reconnect_room', ({ code, sessionToken }, cb) => {
-    const res = roomManager.reconnect({ rawCode: code, sessionToken, socketId: socket.id });
+  socket.on('reconnect_room', ({ code, sessionToken, playerId, recoverySnapshot }, cb) => {
+    const res = roomManager.reconnect({ rawCode: code, sessionToken, playerId, recoverySnapshot, socketId: socket.id });
     if (res.error) {
-      if (cb) cb({ ok: false, error: res.error, permanent: Boolean(res.permanent) });
+      if (cb) {
+        cb({
+          ok: false,
+          error: res.error,
+          permanent: Boolean(res.permanent),
+          canRecoverFromSnapshot: Boolean(res.canRecoverFromSnapshot)
+        });
+      }
       return;
     }
     activeRoomCode = res.room.code;

@@ -253,13 +253,172 @@ export class RoomManager {
     return { room, player };
   }
 
-  reconnect({ rawCode, sessionToken, socketId }) {
+  rehydrateFromClientSnapshot({ code, sessionToken, playerId, recoverySnapshot, socketId }) {
+    if (!recoverySnapshot || normalizeRoomCode(recoverySnapshot.code) !== code) return null;
+    const rawPlayers = Array.isArray(recoverySnapshot.players) ? recoverySnapshot.players : [];
+    const meIdx = rawPlayers.findIndex((p) => p.playerId === playerId);
+    if (meIdx === -1 || rawPlayers.length === 0) return null;
+
+    const config = recoverySnapshot.config || {
+      matchOvers: 20,
+      startingPurseLakhs: 12500,
+      minSquadSize: MAX_SQUAD_SIZE,
+      maxSquadSize: MAX_SQUAD_SIZE,
+      includeLegends: true,
+      impactPlayerRule: true,
+      dewFactor: true,
+      poolScope: 'ipl_universe'
+    };
+
+    const players = rawPlayers.map((p) => {
+      const isMe = p.playerId === playerId;
+      return {
+        playerId: p.playerId,
+        sessionToken: isMe ? (sessionToken || uuidv4()) : null,
+        pendingClaim: !isMe,
+        socketId: isMe ? socketId : null,
+        displayName: p.displayName || 'Manager',
+        isHost: Boolean(p.isHost),
+        ready: Boolean(p.ready),
+        connected: isMe,
+        leftServer: false,
+        franchiseId: p.franchiseId,
+        customTeam: p.customTeam || null
+      };
+    });
+
+    const aSnap = recoverySnapshot.auction;
+    const teamsMap = aSnap?.teams || {};
+    const franchises = Object.values(teamsMap).map((t) => ({
+      id: t.franchiseId,
+      franchiseId: t.franchiseId,
+      name: t.name,
+      shortName: t.shortName,
+      primaryColor: t.primaryColor,
+      secondaryColor: t.secondaryColor,
+      state: t.state,
+      venue: t.venue,
+      pitchProfile: t.pitchProfile,
+      ownerId: t.ownerId,
+      ownerName: t.ownerName,
+      isAI: Boolean(t.isAI)
+    }));
+
+    const room = {
+      code,
+      phase: recoverySnapshot.phase || 'LOBBY',
+      locked: Boolean(recoverySnapshot.locked),
+      createdAt: Date.now(),
+      lastActivityAt: Date.now(),
+      config,
+      players,
+      kickedTokens: new Set(),
+      chatMessages: Array.isArray(recoverySnapshot.chatMessages) ? recoverySnapshot.chatMessages.slice(-100) : [],
+      franchises,
+      playerPool: [],
+      auction: null,
+      transfers: recoverySnapshot.transfers || { listings: [], requests: [] },
+      squadsSetup: recoverySnapshot.squadsSetup || {},
+      match: null,
+      activeFixtureId: recoverySnapshot.activeFixtureId || null,
+      tournament: null
+    };
+
+    if (aSnap) {
+      const resolveIds = (ids) => (Array.isArray(ids) ? ids.map((id) => playerDb.getPlayerById(id)).filter(Boolean) : []);
+      let queue = resolveIds(aSnap.queueIds);
+      if (queue.length === 0) {
+        queue = playerDb.buildAuctionPool({
+          includeLegends: config.includeLegends,
+          poolScope: config.poolScope
+        });
+      }
+      const unsoldPool = resolveIds(aSnap.unsoldIds);
+      const auctionState = {
+        status: aSnap.status || 'LIVE',
+        round: aSnap.round || 'MAIN',
+        queue,
+        currentIndex: typeof aSnap.currentIndex === 'number' ? aSnap.currentIndex : 0,
+        currentPlayer: aSnap.currentPlayer || queue[0] || null,
+        currentBid: aSnap.currentBid || 0,
+        nextBidAmount: aSnap.nextBidAmount || 0,
+        highestBidderId: aSnap.highestBidderId || null,
+        highestBidderName: aSnap.highestBidderName || null,
+        passedTeams: aSnap.passedTeams || [],
+        bidHistory: aSnap.bidHistory || [],
+        unsoldPool,
+        soldLog: aSnap.soldLog || [],
+        teams: teamsMap,
+        timeLeftMs: aSnap.timeLeftMs ?? 10000,
+        gavelStage: aSnap.gavelStage || 'OPEN',
+        lastEvent: aSnap.lastEvent || null,
+        minSquadSize: aSnap.minSquadSize || MAX_SQUAD_SIZE,
+        maxSquadSize: aSnap.maxSquadSize || MAX_SQUAD_SIZE,
+        maxOverseas: aSnap.maxOverseas || 8
+      };
+      room.auction = AuctionEngine.fromSnapshot(room, auctionState, () => {
+        if (room.auction?.state?.status === 'COMPLETED' && room.phase === 'AUCTION') {
+          this.transitionToSquadSetup(room);
+        } else {
+          this.broadcastRoom(room);
+        }
+      });
+    }
+
+    if (recoverySnapshot.tournament) {
+      room.tournament = TournamentEngine.fromSnapshot(recoverySnapshot.tournament, config.matchOvers);
+    }
+
+    if (recoverySnapshot.match) {
+      const m = recoverySnapshot.match;
+      room.match = MatchEngine.fromSnapshot({
+        matchId: m.matchId,
+        totalOvers: m.totalOvers,
+        maxBowlerOvers: m.maxBowlerOvers,
+        isSuperOver: m.isSuperOver,
+        impactPlayerRule: m.impactPlayerRule,
+        dewFactor: m.dewFactor,
+        homeTeam: m.homeTeam,
+        awayTeam: m.awayTeam,
+        state: m
+      }, () => {
+        if (room.match?.state?.phaseStatus === 'COMPLETED' && room.activeFixtureId && room.tournament) {
+          room.tournament.recordMatchResult(room.activeFixtureId, room.match.state);
+        }
+        this.broadcastRoom(room);
+      }, false);
+    }
+
+    this.rooms.set(code, room);
+    this.syncPresenceTimers(room);
+    this.saveSnapshotNow();
+    return { room, player: players[meIdx] };
+  }
+
+  reconnect({ rawCode, sessionToken, playerId, recoverySnapshot, socketId }) {
     const code = normalizeRoomCode(rawCode);
     if (!code) return { error: 'Invalid room code', permanent: true };
-    if (!this.rooms.has(code)) return { error: 'Room has ended or expired.', permanent: true };
+    if (!this.rooms.has(code)) {
+      if (recoverySnapshot) {
+        const restored = this.rehydrateFromClientSnapshot({ code, sessionToken, playerId, recoverySnapshot, socketId });
+        if (restored) {
+          this.broadcastRoom(restored.room);
+          return restored;
+        }
+      }
+      return { error: 'Room not currently active on server.', canRecoverFromSnapshot: true, permanent: false };
+    }
     const room = this.rooms.get(code);
     if (room.kickedTokens.has(sessionToken)) return { error: 'You were removed from this room.', permanent: true };
-    const player = room.players.find((p) => p.sessionToken === sessionToken && !p.leftServer);
+    let player = room.players.find((p) => p.sessionToken === sessionToken && !p.leftServer);
+    if (!player && playerId) {
+      // Allow re-claiming seat in a snapshot-restored room by original playerId
+      player = room.players.find((p) => p.pendingClaim && p.playerId === playerId && !p.leftServer);
+      if (player) {
+        player.sessionToken = sessionToken || uuidv4();
+        player.pendingClaim = false;
+      }
+    }
     if (!player) return { error: 'Session expired or already left.', permanent: true };
 
     player.socketId = socketId;

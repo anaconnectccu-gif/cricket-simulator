@@ -344,8 +344,33 @@ assert.ok(rec2.room && !rec2.error, 'Player 2 must reconnect after restart');
 assert.equal(rec1.room.phase, 'AUCTION', 'Restored room must resume in AUCTION phase');
 assert.equal(rec1.room.auction.state.currentPlayer?.id, savedBidPlayer, 'Same auction lot must resume');
 assert.equal(rec1.room.auction.getPublicState().pausedForReconnect, false, 'Auction resumes once humans reconnect');
+
+// 6b. Ephemeral Container Wipe Recovery via Client Backup Snapshot
+const clientBackupSnapshot = JSON.parse(JSON.stringify(rmRestored.getPublicRoomState(rec1.room)));
 rmRestored.shutdownAll();
 try { fs.unlinkSync(tmpSnapPath); } catch {}
+const rmFreshContainer = new RoomManager(mockIo, { enablePersistence: false });
+const probeMissing = rmFreshContainer.reconnect({ rawCode: pRoom.code, sessionToken: p1.sessionToken, playerId: p1.playerId, socketId: 's_a3' });
+assert.equal(probeMissing.canRecoverFromSnapshot, true, 'Missing server room must invite client snapshot recovery');
+const resynced1 = rmFreshContainer.reconnect({
+  rawCode: pRoom.code,
+  sessionToken: p1.sessionToken,
+  playerId: p1.playerId,
+  recoverySnapshot: clientBackupSnapshot,
+  socketId: 's_a3'
+});
+assert.ok(resynced1.room && !resynced1.error, 'First returning player must resurrect wiped room seamlessly');
+assert.equal(resynced1.room.phase, 'AUCTION');
+assert.equal(resynced1.room.auction.state.currentPlayer?.id, savedBidPlayer);
+const resynced2 = rmFreshContainer.reconnect({
+  rawCode: pRoom.code,
+  sessionToken: p2Join.player.sessionToken,
+  playerId: p2Join.player.playerId,
+  socketId: 's_b3'
+});
+assert.ok(resynced2.room && !resynced2.error, 'Second player must seamlessly reclaim their exact seat after container wipe');
+assert.equal(resynced2.player.franchiseId, 'KKR');
+rmFreshContainer.shutdownAll();
 
 match.stop();
 auction.stop();

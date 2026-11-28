@@ -393,6 +393,7 @@ export class TournamentEngine {
     const mostSixes = [...allStats].filter((p) => p.sixes > 0).sort((a, b) => b.sixes - a.sixes).slice(0, 5);
 
     return {
+      totalOvers: this.totalOvers,
       mode: this.mode,
       phase: this.phase,
       championTeamId: this.championTeamId,
@@ -400,6 +401,7 @@ export class TournamentEngine {
       standings: this.getSortedStandings(),
       fixtures: this.fixtures,
       bracket: this.bracket,
+      playerStats: this.playerStats,
       leaders: { orangeCap, purpleCap, mostSixes }
     };
   }
@@ -418,12 +420,19 @@ export class TournamentEngine {
     };
   }
 
-  static fromSnapshot(snapshot) {
+  static fromSnapshot(snapshot, fallbackOvers = 20) {
     const t = Object.create(TournamentEngine.prototype);
-    t.totalOvers = snapshot.totalOvers;
-    t.mode = snapshot.mode;
+    t.totalOvers = snapshot.totalOvers || fallbackOvers;
+    t.mode = snapshot.mode || 'LEAGUE';
     t.teamsMeta = snapshot.teamsMeta || {};
-    t.standings = snapshot.standings || {};
+    if (Array.isArray(snapshot.standings)) {
+      t.standings = {};
+      for (const s of snapshot.standings) {
+        if (s?.franchiseId) t.standings[s.franchiseId] = s;
+      }
+    } else {
+      t.standings = snapshot.standings || {};
+    }
     t.fixtures = snapshot.fixtures || [];
     t.bracket = snapshot.bracket || null;
     t.phase = snapshot.phase || 'LEAGUE';

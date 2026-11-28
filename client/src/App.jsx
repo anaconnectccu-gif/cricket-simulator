@@ -10,6 +10,7 @@ import PlayerDatabaseModal from './components/PlayerDatabaseModal.jsx';
 import RoomChatDrawer from './components/RoomChatDrawer.jsx';
 
 const SESSION_KEY = 'cricket_sim_private_session_v1';
+const BACKUP_KEY = 'cricket_sim_room_backup_v1';
 const DEVICE_KEY = 'cricket_sim_device_mode_v1';
 const AUTO_RECONNECT_KEY = 'cricket_sim_auto_reconnect_v1';
 
@@ -19,6 +20,18 @@ function readSavedSession() {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     return parsed?.code && parsed?.sessionToken ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function readBackupSnapshot(expectedCode) {
+  try {
+    const raw = localStorage.getItem(BACKUP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.code || (expectedCode && parsed.code !== expectedCode)) return null;
+    return parsed;
   } catch {
     return null;
   }
@@ -75,12 +88,13 @@ export default function App() {
 
   const clearSavedSession = useCallback(() => {
     localStorage.removeItem(SESSION_KEY);
+    localStorage.removeItem(BACKUP_KEY);
     setSavedSession(null);
     setReconnectNotice('');
     setReconnecting(false);
   }, []);
 
-  // Keep savedSession phase & team synchronized whenever live roomState updates
+  // Keep savedSession & compact room backup synchronized whenever live roomState updates
   useEffect(() => {
     if (!roomState || !playerId) return;
     const me = roomState.players?.find((p) => p.playerId === playerId);
@@ -91,9 +105,28 @@ export default function App() {
       teamId: me?.franchiseId,
       phase: roomState.phase
     });
+    try {
+      const compactBackup = {
+        code: roomState.code,
+        phase: roomState.phase,
+        locked: roomState.locked,
+        config: roomState.config,
+        players: roomState.players,
+        transfers: roomState.transfers,
+        squadsSetup: roomState.squadsSetup,
+        activeFixtureId: roomState.activeFixtureId,
+        chatMessages: (roomState.chatMessages || []).slice(-60),
+        auction: roomState.auction,
+        match: roomState.match,
+        tournament: roomState.tournament
+      };
+      localStorage.setItem(BACKUP_KEY, JSON.stringify(compactBackup));
+    } catch {
+      // Ignore quota errors on unusually restricted storage modes
+    }
   }, [roomState, playerId, persistSessionMeta]);
 
-  const performReconnect = useCallback(({ manual = false } = {}) => {
+  const performReconnect = useCallback(({ manual = false, withRecovery = false } = {}) => {
     const saved = readSavedSession();
     if (!saved) {
       setReconnecting(false);
@@ -103,7 +136,7 @@ export default function App() {
       setReconnecting(false);
       return;
     }
-    if (reconnectInFlightRef.current) return;
+    if (reconnectInFlightRef.current && !withRecovery) return;
 
     reconnectInFlightRef.current = true;
     setReconnecting(true);
@@ -115,37 +148,57 @@ export default function App() {
       return;
     }
 
-    socket.timeout(7000).emit('reconnect_room', { code: saved.code, sessionToken: saved.sessionToken }, (err, res) => {
-      reconnectInFlightRef.current = false;
-      if (err) {
-        // Transient timeout (e.g. cold Render server wake-up or waking phone): NEVER wipe session!
-        setReconnectNotice(`Server waking up / network busy for room ${saved.code}. Retrying...`);
-        return;
+    const recoverySnapshot = withRecovery ? readBackupSnapshot(saved.code) : null;
+    socket.timeout(7000).emit(
+      'reconnect_room',
+      {
+        code: saved.code,
+        sessionToken: saved.sessionToken,
+        playerId: saved.playerId,
+        recoverySnapshot
+      },
+      (err, res) => {
+        reconnectInFlightRef.current = false;
+        if (err) {
+          // Transient timeout (e.g. cold Render server wake-up or waking phone): NEVER wipe session!
+          setReconnectNotice(`Server waking up / network busy for room ${saved.code}. Retrying...`);
+          return;
+        }
+        if (res?.ok) {
+          setKickedMsg('');
+          setReconnectNotice('');
+          setReconnecting(false);
+          setPlayerId(res.playerId);
+          setRoomState(res.roomState);
+          persistSessionMeta({
+            code: res.code,
+            playerId: res.playerId,
+            sessionToken: res.sessionToken,
+            username: res.username,
+            teamId: res.teamId,
+            phase: res.roomState?.phase
+          });
+        } else if (res?.canRecoverFromSnapshot && !withRecovery) {
+          const hasBackup = Boolean(readBackupSnapshot(saved.code));
+          if (hasBackup) {
+            performReconnect({ manual: true, withRecovery: true });
+          } else {
+            clearSavedSession();
+            setRoomState(null);
+            setPlayerId(null);
+            setKickedMsg('Previous room expired on server.');
+          }
+        } else if (res?.permanent) {
+          clearSavedSession();
+          setRoomState(null);
+          setPlayerId(null);
+          setKickedMsg(res.error || 'Your previous room session has ended.');
+        } else {
+          setReconnecting(false);
+          setReconnectNotice(res?.error || 'Could not sync room yet — tap Reconnect to retry.');
+        }
       }
-      if (res?.ok) {
-        setKickedMsg('');
-        setReconnectNotice('');
-        setReconnecting(false);
-        setPlayerId(res.playerId);
-        setRoomState(res.roomState);
-        persistSessionMeta({
-          code: res.code,
-          playerId: res.playerId,
-          sessionToken: res.sessionToken,
-          username: res.username,
-          teamId: res.teamId,
-          phase: res.roomState?.phase
-        });
-      } else if (res?.permanent) {
-        clearSavedSession();
-        setRoomState(null);
-        setPlayerId(null);
-        setKickedMsg(res.error || 'Your previous room session has ended.');
-      } else {
-        setReconnecting(false);
-        setReconnectNotice(res?.error || 'Could not sync room yet — tap Reconnect to retry.');
-      }
-    });
+    );
   }, [clearSavedSession, persistSessionMeta]);
 
   useEffect(() => {
@@ -420,7 +473,50 @@ export default function App() {
       <div className={containerWidthCls}>
         <div className={dockChatOnSide ? 'flex gap-4 items-start px-3 pt-2' : ''}>
           <div className="flex-1 min-w-0">
-            {(!roomState || roomState.phase === 'LOBBY') && (
+            {!roomState && savedSession && (autoReconnect || reconnecting) ? (
+              <div className="min-h-[70vh] flex items-center justify-center p-4">
+                <div className="bg-[#131A2A] border border-amber-400/35 rounded-3xl max-w-md w-full p-6 text-center space-y-4 shadow-2xl">
+                  <div className="w-12 h-12 rounded-2xl bg-amber-400/15 border border-amber-400/35 flex items-center justify-center mx-auto text-amber-300">
+                    <RefreshCw className="w-6 h-6 animate-spin" />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-black uppercase tracking-widest text-amber-400">
+                      Restoring Your Exact Position
+                    </div>
+                    <h2 className="text-xl font-black text-white">
+                      Room <span className="font-mono-num text-amber-300">{savedSession.code}</span>
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      {savedSession.username || 'Player'} ({savedSession.teamId || 'Team'}) • Phase:{' '}
+                      <strong className="text-emerald-300">{savedSession.phase || 'LIVE'}</strong>
+                    </p>
+                  </div>
+                  <p className="text-xs text-slate-300">
+                    {reconnectNotice || 'Reconnecting automatically to pick up right where every player left off...'}
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-2 pt-1">
+                    <button
+                      onClick={() => performReconnect({ manual: true })}
+                      className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black cursor-pointer"
+                    >
+                      Retry Now
+                    </button>
+                    <button
+                      onClick={toggleAutoReconnect}
+                      className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
+                    >
+                      Switch to Manual
+                    </button>
+                    <button
+                      onClick={clearSavedSession}
+                      className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 text-xs font-bold cursor-pointer"
+                    >
+                      Discard Session
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (!roomState || roomState.phase === 'LOBBY') && (
               <LandingAndLobby
                 roomState={roomState}
                 playerId={playerId}

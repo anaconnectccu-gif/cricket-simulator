@@ -601,7 +601,9 @@ export class AuctionEngine {
       minSquadSize: this.state.minSquadSize,
       maxSquadSize: this.state.maxSquadSize,
       maxOverseas: this.state.maxOverseas,
-      pausedForReconnect: Boolean(this.systemPaused)
+      pausedForReconnect: Boolean(this.systemPaused),
+      queueIds: this.state.queue.map((p) => p.id),
+      unsoldIds: this.state.unsoldPool.map((p) => p.id)
     };
   }
 }
